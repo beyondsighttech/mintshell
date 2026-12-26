@@ -8,6 +8,9 @@ pub struct VolumeStatus {
     pub available: bool,
     pub percent: u8,
     pub muted: bool,
+    pub mic_available: bool,
+    pub mic_percent: u8,
+    pub mic_muted: bool,
     pub error_message: Option<String>,
 }
 
@@ -20,54 +23,70 @@ impl VolumeStatus {
             );
         }
         if self.muted {
-            format!("Volume muted ({}%)", self.percent)
+            format!("Speaker muted ({}%)", self.percent)
         } else {
-            format!("Volume {}%", self.percent)
+            format!("Speaker volume {}%", self.percent)
+        }
+    }
+
+    pub fn mic_summary_text(&self) -> String {
+        if !self.mic_available {
+            return "Microphone unavailable".to_string();
+        }
+        if self.mic_muted {
+            format!("Microphone muted ({}%)", self.mic_percent)
+        } else {
+            format!("Microphone {}%", self.mic_percent)
         }
     }
 }
 
 pub fn get_status() -> VolumeStatus {
-    let vol_out = match Command::new("pactl")
-        .args(["get-sink-volume", "@DEFAULT_SINK@"])
-        .output()
-    {
+    let (available, percent, muted, error_message) = read_pactl_target("sink", "@DEFAULT_SINK@");
+    let (mic_available, mic_percent, mic_muted, _) = read_pactl_target("source", "@DEFAULT_SOURCE@");
+
+    VolumeStatus {
+        available,
+        percent,
+        muted,
+        mic_available,
+        mic_percent,
+        mic_muted,
+        error_message,
+    }
+}
+
+fn read_pactl_target(kind: &str, target: &str) -> (bool, u8, bool, Option<String>) {
+    let vol_cmd = format!("get-{kind}-volume");
+    let mute_cmd = format!("get-{kind}-mute");
+
+    let vol_out = match Command::new("pactl").args([&vol_cmd, target]).output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
         Ok(o) => {
-            return VolumeStatus {
-                available: false,
-                percent: 0,
-                muted: false,
-                error_message: Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-            };
+            return (
+                false,
+                0,
+                false,
+                Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+            );
         }
-        Err(e) => {
-            return VolumeStatus {
-                available: false,
-                percent: 0,
-                muted: false,
-                error_message: Some(e.to_string()),
-            };
-        }
+        Err(e) => return (false, 0, false, Some(e.to_string())),
     };
 
     let mute_out = Command::new("pactl")
-        .args(["get-sink-mute", "@DEFAULT_SINK@"])
+        .args([&mute_cmd, target])
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
 
-    let percent = parse_pactl_percent(&vol_out).unwrap_or(0);
-    let muted = parse_pactl_mute(&mute_out);
-
-    VolumeStatus {
-        available: true,
-        percent,
-        muted,
-        error_message: None,
-    }
+    (
+        true,
+        parse_pactl_percent(&vol_out).unwrap_or(0),
+        parse_pactl_mute(&mute_out),
+        None,
+    )
 }
 
 pub fn set_volume(percent: u8) -> AppResult<VolumeStatus> {
@@ -99,6 +118,21 @@ pub fn toggle_mute() -> AppResult<VolumeStatus> {
         )));
     }
     log_info!("audio", "Toggled output mute");
+    Ok(get_status())
+}
+
+pub fn toggle_mic_mute() -> AppResult<VolumeStatus> {
+    let out = Command::new("pactl")
+        .args(["set-source-mute", "@DEFAULT_SOURCE@", "toggle"])
+        .output()
+        .map_err(|e| AppError::Audio(format!("Failed to run pactl: {e}")))?;
+    if !out.status.success() {
+        return Err(AppError::Audio(format!(
+            "Failed to toggle microphone mute: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    log_info!("audio", "Toggled microphone mute");
     Ok(get_status())
 }
 

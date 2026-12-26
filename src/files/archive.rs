@@ -245,6 +245,77 @@ pub fn extract_archive(
     Ok(dest_dir.to_path_buf())
 }
 
+/// Lists archive entries without extracting, failing cleanly on encrypted archives.
+pub fn list_archive_contents(archive_path: &Path, limit: usize) -> AppResult<Vec<String>> {
+    if !archive_path.is_file() {
+        return Err(AppError::Io(format!(
+            "Archive not found: {}",
+            archive_path.display()
+        )));
+    }
+
+    let output = if is_tar_family(archive_path) {
+        Command::new("tar")
+            .arg("-tf")
+            .arg(archive_path)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| AppError::Launch(format!("Could not run tar: {e}")))?
+    } else {
+        Command::new("7z")
+            .arg("l")
+            .arg("-ba")
+            .arg("-p")
+            .arg("--")
+            .arg(archive_path)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| AppError::Launch(format!("Could not run 7z: {e}")))?
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+        if combined.contains("password") || combined.contains("encrypted") {
+            return Err(AppError::AuthFailed(
+                "This archive is password-protected; extract it to enter the password.".to_string(),
+            ));
+        }
+        return Err(AppError::Io(format!(
+            "Could not list archive contents: {}",
+            stderr.trim()
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let entries: Vec<String> = if is_tar_family(archive_path) {
+        stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(limit)
+            .map(ToString::to_string)
+            .collect()
+    } else {
+        // `7z l -ba` prints fixed columns where the relative path starts after column 53.
+        stdout
+            .lines()
+            .filter_map(|l| {
+                let name = if l.len() > 53 { l[53..].trim() } else { l.trim() };
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(name.to_string())
+                }
+            })
+            .take(limit)
+            .collect()
+    };
+
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,6 +353,12 @@ mod tests {
             extract_archive(&arch, &dest, None).unwrap();
             let data = fs::read_to_string(dest.join("my folder/hello.txt")).unwrap();
             assert_eq!(data, "mintshell archive test");
+
+            let contents = list_archive_contents(&arch, 50).unwrap();
+            assert!(
+                contents.iter().any(|e| e.contains("hello.txt")),
+                "preview missing hello.txt for {fmt:?}: {contents:?}"
+            );
         }
         let _ = fs::remove_dir_all(dir);
     }

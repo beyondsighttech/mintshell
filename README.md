@@ -13,9 +13,11 @@ It sits cleanly **on top of MATE**. It does **not** replace MATE, Marco, Caja, M
 | Shortcut | Action | Highlights |
 |---|---|---|
 | `Super + R` | **Run Dialog** | Instant focus, Up/Down command history, direct argv launch (no shell injection), opens URLs/folders via `xdg-open`, exact app-name fallback, inline error alerts |
-| `Super + B` | **Quick Settings & Notification Area** | Windows `Win+B`-style hub: Clock/Date, Wi-Fi (status, toggle, async scan, connect/disconnect with masked password prompt via NetworkManager D-Bus), Volume slider & Mute (PipeWire/PulseAudio), Battery & Power Modes (UPower), Bluetooth toggle (BlueZ), and live System Tray items (KDE StatusNotifier + XApp StatusIcon, deduplicated) |
+| `Super + B` | **Quick Settings & Notification Area** | Windows `Win+B`-style hub: Clock/Date, Wi-Fi (status, toggle, async scan, connect/disconnect with masked password prompt via NetworkManager D-Bus), Speaker volume slider & Mute + **Mic Mute** (PipeWire/PulseAudio), **Display Brightness slider** (systemd-logind, no root), Battery & Power Modes (UPower), Bluetooth toggle + **Paired Devices list** (BlueZ), live System Tray items (KDE StatusNotifier + XApp StatusIcon, deduplicated), and modal error dialogs for Linda |
 | `Super + S` | **Application Search** | Fast `.desktop` scanner (filters out screensaver clutter and non-MATE entries), Up/Down arrow navigation straight from the search box, debounced polite announcements |
 | `Super + Tab` | **Accessible Window Switcher** | Lists open X11 windows via EWMH (`x11rb`), Up/Down/Left/Right navigation, activates across workspaces, restores focus on Escape; preserves `Alt + Tab` |
+| `Ctrl + Shift + Esc` | **Task Manager** | Pure-Rust `/proc` process viewer sorted by memory, filter by name/PID, toggle system processes, `End Task` (`SIGTERM`) & `Force End` (`SIGKILL`) with confirmation |
+| `Super + V` | **Clipboard History** | Private local text clipboard history (`0600`, never logged), auto-captures current clipboard on open, `Enter` copies back, `Delete` removes, `Clear All` |
 | `Super + D` | **Show Desktop / Restore** | Uses Marco's `_NET_SHOWING_DESKTOP`; skips when a fullscreen app is active |
 | `Super + E` | **File Manager** | Launches `caja` by default, or **MintShell Files** when installed with `--default-files` |
 | `Super + I` | **System Settings** | Opens `mate-control-center` |
@@ -26,14 +28,17 @@ It sits cleanly **on top of MATE**. It does **not** replace MATE, Marco, Caja, M
 
 A classic Windows Explorer-style, keyboard-accessible file manager companion (optional default folder handler — **Caja stays installed**):
 
-- Classic **`File | Edit | View | Help`** menu bar (`F10`), toolbar (`Back`, `Forward`, `Up`, `Refresh`), Address Bar (`Alt+D` / `Ctrl+L`), folder filter (`Ctrl+F`), and **Quick Access & Drives** sidebar (automatically lists mounted drives under `/run/media/$USER` and `/media/$USER`)
-- Classic **Windows Context Menu** (`Shift+F10`, `Menu` key, or right-click)
+- Classic **`_File | _Edit | _View | _Help`** menu bar (`F10` / `Alt+F`), toolbar (`Back`, `Forward`, `Up`, `Refresh`), Address Bar (`Alt+D` / `Ctrl+L`), folder filter (`Ctrl+F`), **Recursive Search** (`Ctrl+Shift+F`), and **Quick Access & Drives** sidebar (**Recycle Bin**, mounted drives under `/run/media/$USER` & `/media/$USER` with **free/total disk space**)
+- **Single-Tab-stop** keyboard navigation across all MintShell lists (`Tab`/`Shift+Tab` exit lists; `Up`/`Down` navigate items; **first-letter type-ahead jump** inside `MintShell Files`)
+- Classic **Windows Context Menu** (`Shift+F10`, `Menu` key, or right-click) with **Open With...** and **Modal Error Dialogs** for Linda
 - **Archive support** (no shell strings — uses installed `zip`, `7z`, `tar`):
+  - **View Archive Contents** (preview without extracting)
   - **Compress to**: `.zip`, `.7z`, `.tar.gz`
   - **Extract**: `.zip`, `.7z`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`, `.rar`
   - **Extract All...** (into its own subfolder, Windows-style) and **Extract Here**
   - Password-protected archives prompt cleanly via a masked dialog without hanging or logging passwords
   - **Open Archive (Engrampa)** shortcut included
+- **Recycle Bin (Trash) view** right inside Quick Access: view deleted items with original paths, **Restore**, **Delete Permanently**, and **Empty Recycle Bin**
 - Safe file operations:
   - `Delete` moves to **Recycle Bin / Trash** (`gio trash`)
   - `Shift+Delete` deletes permanently after confirmation (default focus on `Cancel`)
@@ -92,6 +97,8 @@ mintshell run                # Run dialog (Super+R)
 mintshell quick-settings     # Quick Settings & Notification Area (Super+B)
 mintshell search             # Application Search (Super+S)
 mintshell window-switcher    # Window Switcher (Super+Tab)
+mintshell task-manager       # Accessible Task Manager (Ctrl+Shift+Esc)
+mintshell clipboard          # Clipboard History (Super+V)
 mintshell files [PATH]       # Open MintShell Files (also accepts file:// URIs)
 mintshell show-desktop       # Toggle Show Desktop (Super+D)
 mintshell lock               # Lock screen (Super+L)
@@ -111,6 +118,8 @@ mintshell --help
 - `Alt+Left` / `Alt+Right`: Back / Forward
 - `Alt+D` or `Ctrl+L`: Focus Address Bar
 - `Ctrl+F`: Filter current folder (`Escape` clears filter and returns focus to file list)
+- `Ctrl+Shift+F`: Recursive search in subfolders
+- Typing letters in the file list: First-letter jump (Windows Explorer style)
 - `F5`: Refresh | `F2`: Rename | `Alt+Enter`: Properties
 - `Delete`: Recycle Bin (Trash) | `Shift+Delete`: Permanent delete (with confirmation)
 - `Ctrl+C` / `Ctrl+X` / `Ctrl+V`: Copy / Cut / Paste | `Ctrl+A`: Select all

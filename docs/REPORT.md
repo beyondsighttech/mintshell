@@ -1,9 +1,22 @@
-# MintShell v0.1.0 — Implementation & Verification Report
+# MintShell v0.2.0 — Implementation & Verification Report
 
 Date: 2026-12-26  
 Target: Linux Mint 27 (Adrien) MATE, Ubuntu 26.04 (`resolute`), X11 (`DISPLAY=:0`), Linda `2026.3.1`
 
-## 1. Deliverables Summary
+## v0.2.0 Upgrade Highlights
+
+- **Modal Error Dialogs everywhere**: `Run`, `Quick Settings`, `MintShell Files`, and `Task Manager` use `ui::show_error_dialog` so Linda announces errors reliably even without `object:announcement`.
+- **Single-Tab-stop `ListBox` navigation**: `Tab`/`Shift+Tab` exit lists cleanly across every dialog (`Up`/`Down` navigate inside lists).
+- **Quick Settings (`Super+B`)**: Added **Microphone Mute**, **Display Brightness slider** (`systemd-logind` `SetBrightness`, no root), and **Paired Bluetooth Devices list** (connect/disconnect via BlueZ D-Bus).
+- **MintShell Files (`Super+E`)**: Added **Recycle Bin (Trash)** view (Restore / Delete Permanently / Empty), **Drive free/total space**, **First-letter type-ahead jump**, **Archive Contents preview**, **Recursive Subfolder Search (`Ctrl+Shift+F`)**, **Open With...**, and menu mnemonics (`_File`, `_Edit`, `_View`, `_Help`).
+- **Task Manager (`Ctrl+Shift+Esc`)**: Pure-Rust `/proc` viewer sorted by memory with filter, system process toggle, and confirmed `SIGTERM`/`SIGKILL`.
+- **Clipboard History (`Super+V`)**: Private local text history (`0600`, never logged) auto-capturing clipboard on open, `Enter` to copy back, `Delete` to remove, `Clear All`.
+- **GitHub Actions CI**: `.github/workflows/ci.yml` runs `cargo test --locked` and `cargo build --release --locked`.
+- **v0.2.0 Verification**: **32/32 unit tests passed**, release build `3.7 MB` with **0 errors, 0 warnings**, all **10 shortcuts** `[OK]` (zero conflicts), live AT-SPI audit **PASS** on `task-manager` (`614 ms`, 107 procs), `clipboard` (`633 ms`), `quick-settings` (`656 ms`, 7 headings incl. Mic/Brightness/BT devices), and `files` (`772 ms`, Recycle Bin + drive free space).
+
+---
+
+## v0.1.0 Baseline Summary
 
 - **Complete Rust source code**: `src/` (12 backend/core modules + 5 UI modules)
 - **Release binary**: `target/release/mintshell` (`3.0 MB`, stripped, `opt-level = "s"`, `lto = "thin"`)

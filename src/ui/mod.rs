@@ -1,6 +1,8 @@
 pub mod app_search;
+pub mod clipboard_ui;
 pub mod quick_settings;
 pub mod run_dialog;
+pub mod task_manager;
 pub mod window_switcher;
 
 use std::cell::RefCell;

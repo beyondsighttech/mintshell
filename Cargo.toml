@@ -1,6 +1,6 @@
 [package]
 name = "mintshell"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Lightweight, keyboard-first, accessible Windows-style desktop companion for Linux Mint MATE"
 license = "MIT"

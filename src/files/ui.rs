@@ -16,7 +16,11 @@ use gtk4::{
 use crate::a11y;
 use crate::error::AppError;
 use crate::files::archive::{self, ArchiveFormat};
-use crate::files::{ClipboardMode, ClipboardState, FileItem, SidebarPlace, SortColumn, SortOrder, fs_ops};
+use crate::files::{
+    ClipboardMode, ClipboardState, FileItem, SidebarPlace, SortColumn, SortOrder, TrashEntry,
+    fs_ops,
+};
+use crate::launcher;
 use crate::ui;
 
 struct ExplorerState {
@@ -24,6 +28,8 @@ struct ExplorerState {
     back_stack: Vec<PathBuf>,
     forward_stack: Vec<PathBuf>,
     items: Vec<FileItem>,
+    in_trash: bool,
+    trash_items: Vec<TrashEntry>,
     sidebar: Vec<SidebarPlace>,
     clipboard: Option<ClipboardState>,
     show_hidden: bool,
@@ -200,6 +206,8 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         back_stack: Vec::new(),
         forward_stack: Vec::new(),
         items: Vec::new(),
+        in_trash: false,
+        trash_items: Vec::new(),
         sidebar: fs_ops::sidebar_places(),
         clipboard: None,
         show_hidden: false,
@@ -228,12 +236,16 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
     let announce_status = {
         let status_label = status_label.clone();
         let error_label = error_label.clone();
+        let win_w = window.downgrade();
         move |msg: &str, is_error: bool| {
             status_label.set_text(msg);
             if is_error {
                 error_label.set_text(msg);
                 error_label.set_visible(true);
                 a11y::announce_assertive(&error_label, msg);
+                if let Some(w) = win_w.upgrade() {
+                    ui::show_error_dialog(&w, "MintShell Files Error", msg, || {});
+                }
             } else {
                 error_label.set_visible(false);
                 a11y::announce_polite(&status_label, msg);
@@ -286,10 +298,11 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         let load_gen = load_gen.clone();
         let update_status_summary = update_status_summary.clone();
         Rc::new(move |announce_loaded: bool, focus_path: Option<PathBuf>| {
-            let (dir, show_hidden, filter, sort_col, sort_order, has_back, has_fwd) = {
+            let (dir, in_trash, show_hidden, filter, sort_col, sort_order, has_back, has_fwd) = {
                 let st = state.borrow();
                 (
                     st.current_dir.clone(),
+                    st.in_trash,
                     st.show_hidden,
                     st.filter.clone(),
                     st.sort_col,
@@ -298,6 +311,77 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                     !st.forward_stack.is_empty(),
                 )
             };
+
+            if in_trash {
+                window.set_title(Some("Recycle Bin — MintShell Files"));
+                addr_entry.set_text("trash:///");
+                back_btn.set_sensitive(has_back);
+                forward_btn.set_sensitive(has_fwd);
+                up_btn.set_sensitive(false);
+
+                let generation = load_gen.get().wrapping_add(1);
+                load_gen.set(generation);
+                let load_gen_c = load_gen.clone();
+                let state_c = state.clone();
+                let file_list_c = file_list.clone();
+                let error_label_c = error_label.clone();
+                let status_label_c = status_label.clone();
+                ui::spawn_bg(fs_ops::list_trash, move |trash_items| {
+                    if load_gen_c.get() != generation {
+                        return;
+                    }
+                    if let Some(pop) = state_c.borrow_mut().active_popover.take() {
+                        pop.unparent();
+                    }
+                    file_list_c.remove_all();
+                    error_label_c.set_visible(false);
+                    let count = trash_items.len();
+                    for item in &trash_items {
+                        let text = item.accessible_label();
+                        let lbl = Label::builder()
+                            .label(&text)
+                            .halign(Align::Start)
+                            .wrap(true)
+                            .build();
+                        lbl.add_css_class("mintshell-row");
+                        let row = ListBoxRow::builder().child(&lbl).build();
+                        a11y::set_label(&row, &text);
+                        file_list_c.append(&row);
+                    }
+                    if trash_items.is_empty() {
+                        let empty_lbl = Label::builder()
+                            .label("Recycle Bin is empty.")
+                            .halign(Align::Start)
+                            .build();
+                        empty_lbl.add_css_class("mintshell-row");
+                        let row = ListBoxRow::builder()
+                            .child(&empty_lbl)
+                            .selectable(false)
+                            .activatable(false)
+                            .build();
+                        a11y::set_label(&row, "Recycle Bin is empty.");
+                        file_list_c.append(&row);
+                    }
+                    {
+                        let mut st = state_c.borrow_mut();
+                        st.items.clear();
+                        st.trash_items = trash_items;
+                    }
+                    if count > 0
+                        && let Some(r) = file_list_c.row_at_index(0)
+                    {
+                        file_list_c.select_row(Some(&r));
+                        if announce_loaded {
+                            r.grab_focus();
+                        }
+                    }
+                    status_label_c.set_text(&format!(
+                        "Recycle Bin: {count} item{}. Enter restores, Delete removes permanently.",
+                        if count == 1 { "" } else { "s" }
+                    ));
+                });
+                return;
+            }
 
             let folder_title = dir
                 .file_name()
@@ -443,11 +527,34 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
             }
             {
                 let mut st = state.borrow_mut();
-                if st.current_dir != dest {
+                if st.in_trash || st.current_dir != dest {
+                    if !st.in_trash {
+                        let old = st.current_dir.clone();
+                        st.back_stack.push(old);
+                    }
+                    st.forward_stack.clear();
+                    st.in_trash = false;
+                    st.current_dir = dest;
+                }
+                st.filter.clear();
+            }
+            search_entry.set_text("");
+            do_refresh(true, None);
+        })
+    };
+
+    let navigate_to_trash = {
+        let state = state.clone();
+        let search_entry = search_entry.clone();
+        let do_refresh = do_refresh.clone();
+        Rc::new(move || {
+            {
+                let mut st = state.borrow_mut();
+                if !st.in_trash {
                     let old = st.current_dir.clone();
                     st.back_stack.push(old);
                     st.forward_stack.clear();
-                    st.current_dir = dest;
+                    st.in_trash = true;
                 }
                 st.filter.clear();
             }
@@ -469,12 +576,139 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         })
     };
 
-    // --- Reusable operations ---
-    let open_selected = {
-        let selected_paths = selected_paths.clone();
-        let navigate_to = navigate_to.clone();
+    let do_restore_trash = {
+        let state = state.clone();
+        let file_list = file_list.clone();
+        let do_refresh = do_refresh.clone();
         let announce_status = announce_status.clone();
         Rc::new(move || {
+            let entries: Vec<TrashEntry> = {
+                let st = state.borrow();
+                file_list
+                    .selected_rows()
+                    .into_iter()
+                    .filter_map(|r| st.trash_items.get(r.index() as usize).cloned())
+                    .collect()
+            };
+            if entries.is_empty() {
+                announce_status("Select an item in Recycle Bin to restore.", true);
+                return;
+            }
+            let do_r = do_refresh.clone();
+            let an = announce_status.clone();
+            ui::spawn_bg(
+                move || {
+                    for e in &entries {
+                        fs_ops::restore_trash_entry(e)?;
+                    }
+                    Ok::<usize, AppError>(entries.len())
+                },
+                move |res| match res {
+                    Ok(n) => {
+                        do_r(true, None);
+                        an(&format!("Restored {n} item(s) from Recycle Bin."), false);
+                    }
+                    Err(e) => an(&e.to_string(), true),
+                },
+            );
+        })
+    };
+
+    let do_empty_trash = {
+        let window = window.clone();
+        let do_refresh = do_refresh.clone();
+        let announce_status = announce_status.clone();
+        Rc::new(move || {
+            let do_r = do_refresh.clone();
+            let an = announce_status.clone();
+            show_confirm_dialog(
+                &window,
+                "Empty Recycle Bin",
+                "Permanently delete all items in the Recycle Bin? This cannot be undone.",
+                "Empty Recycle Bin",
+                true,
+                move || {
+                    let do_r2 = do_r.clone();
+                    let an2 = an.clone();
+                    ui::spawn_bg(fs_ops::empty_trash, move |res| match res {
+                        Ok(n) => {
+                            do_r2(true, None);
+                            an2(&format!("Emptied Recycle Bin ({n} item(s) removed)."), false);
+                        }
+                        Err(e) => an2(&e.to_string(), true),
+                    });
+                },
+            );
+        })
+    };
+
+    let do_view_archive = {
+        let window = window.clone();
+        let selected_paths = selected_paths.clone();
+        let announce_status = announce_status.clone();
+        Rc::new(move || {
+            let Some(arch) = selected_paths().first().cloned() else {
+                return;
+            };
+            let win_c = window.clone();
+            let an = announce_status.clone();
+            let title = format!(
+                "Archive Contents — {}",
+                arch.file_name().unwrap_or_default().to_string_lossy()
+            );
+            ui::spawn_bg(
+                move || archive::list_archive_contents(&arch, 500),
+                move |res| match res {
+                    Ok(entries) => {
+                        let body = if entries.is_empty() {
+                            "Archive is empty.".to_string()
+                        } else {
+                            entries.join("\n")
+                        };
+                        show_scrollable_list_dialog(&win_c, &title, &entries, &body);
+                    }
+                    Err(e) => an(&e.to_string(), true),
+                },
+            );
+        })
+    };
+
+    let do_open_with = {
+        let window = window.clone();
+        let selected_paths = selected_paths.clone();
+        let announce_status = announce_status.clone();
+        Rc::new(move || {
+            let Some(target) = selected_paths().first().cloned() else {
+                announce_status("Select a file first.", true);
+                return;
+            };
+            show_open_with_dialog(&window, target, announce_status.clone());
+        })
+    };
+
+    let do_find_recursive = {
+        let window = window.clone();
+        let state = state.clone();
+        let navigate_to = navigate_to.clone();
+        let do_refresh = do_refresh.clone();
+        Rc::new(move || {
+            let root_dir = state.borrow().current_dir.clone();
+            show_recursive_search_dialog(&window, root_dir, navigate_to.clone(), do_refresh.clone());
+        })
+    };
+
+    // --- Reusable operations ---
+    let open_selected = {
+        let state = state.clone();
+        let selected_paths = selected_paths.clone();
+        let navigate_to = navigate_to.clone();
+        let do_restore_trash = do_restore_trash.clone();
+        let announce_status = announce_status.clone();
+        Rc::new(move || {
+            if state.borrow().in_trash {
+                do_restore_trash();
+                return;
+            }
             let paths = selected_paths();
             let Some(first) = paths.first() else {
                 return;
@@ -997,6 +1231,11 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         window.add_action(&act);
     };
     add_action("open", open_selected.clone());
+    add_action("open-with", do_open_with.clone());
+    add_action("find-subfolders", do_find_recursive.clone());
+    add_action("view-archive", do_view_archive.clone());
+    add_action("restore-trash", do_restore_trash.clone());
+    add_action("empty-trash", do_empty_trash.clone());
     add_action("new-folder", do_new_folder.clone());
     add_action("new-text", do_new_text.clone());
     add_action("rename", do_rename.clone());
@@ -1108,8 +1347,13 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                 old.unparent();
             }
             let paths = selected_paths();
-            let has_selection = !paths.is_empty();
-            let has_archive = paths.len() == 1 && archive::is_supported_archive(&paths[0]);
+            let in_trash = state.borrow().in_trash;
+            let has_selection = if in_trash {
+                file_list.selected_rows().first().is_some()
+            } else {
+                !paths.is_empty()
+            };
+            let has_archive = !in_trash && paths.len() == 1 && archive::is_supported_archive(&paths[0]);
             let has_clip = state
                 .borrow()
                 .clipboard
@@ -1117,7 +1361,7 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                 .map(|c| !c.paths.is_empty())
                 .unwrap_or(false);
 
-            let model = build_context_menu_model(has_selection, has_archive, has_clip);
+            let model = build_context_menu_model(in_trash, has_selection, has_archive, has_clip);
             let popover = PopoverMenu::from_model(Some(&model));
             popover.set_parent(&file_list);
             popover.set_has_arrow(false);
@@ -1178,14 +1422,19 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
     {
         let state = state.clone();
         let nav = navigate_to.clone();
+        let nav_trash = navigate_to_trash.clone();
         sidebar_list.connect_row_activated(move |_, row| {
-            let dest = state
+            let entry = state
                 .borrow()
                 .sidebar
                 .get(row.index() as usize)
-                .map(|p| p.path.clone());
-            if let Some(p) = dest {
-                nav(p);
+                .cloned();
+            if let Some(p) = entry {
+                if p.is_trash {
+                    nav_trash();
+                } else {
+                    nav(p.path);
+                }
             }
         });
     }
@@ -1230,7 +1479,6 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
     }
     {
         let sl = sidebar_list.clone();
-        let mb = menubar.clone();
         let bb = back_btn.clone();
         let fb = forward_btn.clone();
         let ub = up_btn.clone();
@@ -1243,7 +1491,6 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
             },
             move || {
                 let candidates: Vec<gtk4::Widget> = vec![
-                    mb.clone().upcast(),
                     bb.clone().upcast(),
                     fb.clone().upcast(),
                     ub.clone().upcast(),
@@ -1255,7 +1502,11 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         );
     }
 
-    // File list specific keys (Enter, Backspace, Delete, Shift+Delete, F2, Shift+F10, Menu).
+    // First-letter type-ahead jump inside file list (Windows Explorer style).
+    let typeahead_buf = Rc::new(RefCell::new(String::new()));
+    let typeahead_ts = Rc::new(Cell::new(std::time::Instant::now()));
+
+    // File list specific keys (Enter, Backspace, Delete, Shift+Delete, F2, Shift+F10, Menu, type-ahead).
     {
         let key_ctrl = EventControllerKey::new();
         let os = open_selected.clone();
@@ -1265,9 +1516,14 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         let rn = do_rename.clone();
         let pr = do_properties.clone();
         let show_ctx = show_context_menu.clone();
+        let state_ta = state.clone();
+        let fl_ta = file_list.clone();
+        let buf_ta = typeahead_buf.clone();
+        let ts_ta = typeahead_ts.clone();
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             let shift = mods.contains(ModifierType::SHIFT_MASK);
             let alt = mods.contains(ModifierType::ALT_MASK);
+            let ctrl = mods.contains(ModifierType::CONTROL_MASK);
             match key {
                 Key::Return | Key::KP_Enter if alt => {
                     pr();
@@ -1286,7 +1542,11 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                     Propagation::Stop
                 }
                 Key::Delete => {
-                    tr();
+                    if state_ta.borrow().in_trash {
+                        pd();
+                    } else {
+                        tr();
+                    }
                     Propagation::Stop
                 }
                 Key::F2 => {
@@ -1300,6 +1560,50 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                 Key::F10 if shift => {
                     show_ctx(None);
                     Propagation::Stop
+                }
+                other if !ctrl && !alt => {
+                    if let Some(ch) = other.to_unicode()
+                        && ch.is_alphanumeric()
+                    {
+                        let now = std::time::Instant::now();
+                        let mut buf = buf_ta.borrow_mut();
+                        if now.duration_since(ts_ta.get()).as_millis() > 800 {
+                            buf.clear();
+                        }
+                        ts_ta.set(now);
+                        buf.push(ch.to_ascii_lowercase());
+                        let prefix = buf.clone();
+                        drop(buf);
+
+                        let st = state_ta.borrow();
+                        let names: Vec<String> = if st.in_trash {
+                            st.trash_items.iter().map(|t| t.name.to_ascii_lowercase()).collect()
+                        } else {
+                            st.items.iter().map(|i| i.name.to_ascii_lowercase()).collect()
+                        };
+                        drop(st);
+
+                        if !names.is_empty() {
+                            let cur = fl_ta.selected_row().map(|r| r.index() as usize).unwrap_or(0);
+                            let start = if prefix.len() == 1 {
+                                (cur + 1) % names.len()
+                            } else {
+                                cur
+                            };
+                            let found = (0..names.len())
+                                .map(|off| (start + off) % names.len())
+                                .find(|&idx| names[idx].starts_with(&prefix));
+                            if let Some(idx) = found
+                                && let Some(row) = fl_ta.row_at_index(idx as i32)
+                            {
+                                fl_ta.unselect_all();
+                                fl_ta.select_row(Some(&row));
+                                row.grab_focus();
+                                return Propagation::Stop;
+                            }
+                        }
+                    }
+                    Propagation::Proceed
                 }
                 _ => Propagation::Proceed,
             }
@@ -1348,6 +1652,14 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
             if (alt && matches!(key, Key::d | Key::D)) || (ctrl && matches!(key, Key::l | Key::L)) {
                 addr.grab_focus();
                 addr.select_region(0, -1);
+                return Propagation::Stop;
+            }
+            if ctrl && shift && matches!(key, Key::f | Key::F) {
+                if let Some(w) = win_weak.upgrade()
+                    && let Some(act) = w.lookup_action("find-subfolders")
+                {
+                    act.activate(None);
+                }
                 return Propagation::Stop;
             }
             if ctrl && matches!(key, Key::f | Key::F) {
@@ -1406,8 +1718,11 @@ fn build_menubar_model() -> Menu {
     file_menu.append(Some("New Folder (Ctrl+Shift+N)"), Some("win.new-folder"));
     file_menu.append(Some("New Text Document"), Some("win.new-text"));
     file_menu.append(Some("Open (Enter)"), Some("win.open"));
+    file_menu.append(Some("Open With..."), Some("win.open-with"));
+    file_menu.append(Some("Find in Subfolders (Ctrl+Shift+F)"), Some("win.find-subfolders"));
     file_menu.append(Some("Open Terminal Here"), Some("win.terminal"));
     let arch_sub = Menu::new();
+    arch_sub.append(Some("View Archive Contents"), Some("win.view-archive"));
     arch_sub.append(Some("Compress to ZIP"), Some("win.compress-zip"));
     arch_sub.append(Some("Compress to 7z"), Some("win.compress-7z"));
     arch_sub.append(Some("Compress to tar.gz"), Some("win.compress-targz"));
@@ -1416,16 +1731,17 @@ fn build_menubar_model() -> Menu {
     file_menu.append_submenu(Some("Archive"), &arch_sub);
     file_menu.append(Some("Rename (F2)"), Some("win.rename"));
     file_menu.append(Some("Move to Recycle Bin (Delete)"), Some("win.trash"));
+    file_menu.append(Some("Empty Recycle Bin..."), Some("win.empty-trash"));
     file_menu.append(Some("Properties (Alt+Enter)"), Some("win.properties"));
     file_menu.append(Some("Exit (Ctrl+Q)"), Some("win.exit"));
-    bar.append_submenu(Some("File"), &file_menu);
+    bar.append_submenu(Some("_File"), &file_menu);
 
     let edit_menu = Menu::new();
     edit_menu.append(Some("Cut (Ctrl+X)"), Some("win.cut"));
     edit_menu.append(Some("Copy (Ctrl+C)"), Some("win.copy"));
     edit_menu.append(Some("Paste (Ctrl+V)"), Some("win.paste"));
     edit_menu.append(Some("Select All (Ctrl+A)"), Some("win.select-all"));
-    bar.append_submenu(Some("Edit"), &edit_menu);
+    bar.append_submenu(Some("_Edit"), &edit_menu);
 
     let view_menu = Menu::new();
     view_menu.append(Some("Refresh (F5)"), Some("win.refresh"));
@@ -1436,26 +1752,43 @@ fn build_menubar_model() -> Menu {
     sort_sub.append(Some("Type"), Some("win.sort-type"));
     sort_sub.append(Some("Size"), Some("win.sort-size"));
     view_menu.append_submenu(Some("Sort By"), &sort_sub);
-    bar.append_submenu(Some("View"), &view_menu);
+    bar.append_submenu(Some("_View"), &view_menu);
 
     let help_menu = Menu::new();
     help_menu.append(Some("Keyboard Shortcuts"), Some("win.shortcuts-help"));
-    bar.append_submenu(Some("Help"), &help_menu);
+    bar.append_submenu(Some("_Help"), &help_menu);
 
     bar
 }
 
-fn build_context_menu_model(has_selection: bool, has_archive: bool, has_clip: bool) -> Menu {
+fn build_context_menu_model(
+    in_trash: bool,
+    has_selection: bool,
+    has_archive: bool,
+    has_clip: bool,
+) -> Menu {
     let menu = Menu::new();
+
+    if in_trash {
+        if has_selection {
+            menu.append(Some("Restore"), Some("win.restore-trash"));
+            menu.append(Some("Delete Permanently..."), Some("win.delete-perm"));
+        }
+        menu.append(Some("Empty Recycle Bin..."), Some("win.empty-trash"));
+        menu.append(Some("Refresh"), Some("win.refresh"));
+        return menu;
+    }
 
     if has_selection {
         let primary = Menu::new();
         primary.append(Some("Open"), Some("win.open"));
+        primary.append(Some("Open With..."), Some("win.open-with"));
         primary.append(Some("Open Terminal Here"), Some("win.terminal"));
         menu.append_section(None, &primary);
 
         let arch_sec = Menu::new();
         if has_archive {
+            arch_sec.append(Some("View Archive Contents"), Some("win.view-archive"));
             arch_sec.append(Some("Extract All..."), Some("win.extract-all"));
             arch_sec.append(Some("Extract Here"), Some("win.extract-here"));
             arch_sec.append(Some("Open Archive (Engrampa)"), Some("win.open-engrampa"));
@@ -1876,4 +2209,425 @@ fn expand_tilde(s: &str) -> String {
         return fs_ops::home_dir().join(rest).to_string_lossy().to_string();
     }
     s.to_string()
+}
+
+fn show_scrollable_list_dialog(
+    parent: &ApplicationWindow,
+    title: &str,
+    entries: &[String],
+    fallback_body: &str,
+) {
+    let dlg = Window::builder()
+        .title(title)
+        .transient_for(parent)
+        .modal(true)
+        .default_width(520)
+        .default_height(420)
+        .build();
+    a11y::set_label(&dlg, title);
+
+    let root = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(10)
+        .margin_top(16)
+        .margin_bottom(16)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+
+    let count_lbl = Label::builder()
+        .label(format!("{} item(s)", entries.len()))
+        .halign(Align::Start)
+        .build();
+
+    let lb = ListBox::builder()
+        .selection_mode(SelectionMode::Single)
+        .build();
+    a11y::set_label(&lb, title);
+
+    if entries.is_empty() {
+        let lbl = Label::builder().label(fallback_body).halign(Align::Start).build();
+        lb.append(&lbl);
+    } else {
+        for e in entries {
+            let lbl = Label::builder().label(e).halign(Align::Start).wrap(true).build();
+            lbl.add_css_class("mintshell-row");
+            let row = ListBoxRow::builder().child(&lbl).build();
+            a11y::set_label(&row, e);
+            lb.append(&row);
+        }
+    }
+
+    let scroll = ScrolledWindow::builder()
+        .child(&lb)
+        .vexpand(true)
+        .hexpand(true)
+        .build();
+
+    let close_btn = Button::with_label("Close");
+    close_btn.set_halign(Align::End);
+    let dlg_w = dlg.downgrade();
+    close_btn.connect_clicked(move |_| {
+        if let Some(d) = dlg_w.upgrade() {
+            d.close();
+        }
+    });
+
+    let cb = close_btn.clone();
+    ui::attach_listbox_single_tab_stop(
+        &lb,
+        move || {
+            cb.grab_focus();
+        },
+        {
+            let cb2 = close_btn.clone();
+            move || {
+                cb2.grab_focus();
+            }
+        },
+    );
+
+    root.append(&count_lbl);
+    root.append(&scroll);
+    root.append(&close_btn);
+    dlg.set_child(Some(&root));
+    attach_dialog_escape(&dlg);
+    dlg.present();
+    ui::focus_list_active_row(&lb);
+}
+
+fn show_open_with_dialog<A>(parent: &ApplicationWindow, target: PathBuf, announce: A)
+where
+    A: Fn(&str, bool) + Clone + 'static,
+{
+    let dlg = Window::builder()
+        .title("Open With")
+        .transient_for(parent)
+        .modal(true)
+        .default_width(480)
+        .default_height(420)
+        .build();
+    a11y::set_label(&dlg, "Open With dialog");
+
+    let root = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(10)
+        .margin_top(16)
+        .margin_bottom(16)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+
+    let search = SearchEntry::builder()
+        .hexpand(true)
+        .placeholder_text("Filter applications...")
+        .build();
+    a11y::set_label(&search, "Filter applications");
+
+    let lb = ListBox::builder()
+        .selection_mode(SelectionMode::Single)
+        .activate_on_single_click(false)
+        .build();
+    a11y::set_label(&lb, "Installed applications");
+
+    let scroll = ScrolledWindow::builder()
+        .child(&lb)
+        .vexpand(true)
+        .hexpand(true)
+        .build();
+
+    let btns = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .halign(Align::End)
+        .build();
+    let cancel_btn = Button::with_label("Cancel");
+    let open_btn = Button::with_label("Open");
+    open_btn.add_css_class("suggested-action");
+    btns.append(&cancel_btn);
+    btns.append(&open_btn);
+
+    root.append(&search);
+    root.append(&scroll);
+    root.append(&btns);
+    dlg.set_child(Some(&root));
+
+    let all_apps = Rc::new(launcher::scan_applications());
+    let shown: Rc<RefCell<Vec<launcher::DesktopApp>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let populate = {
+        let lb = lb.clone();
+        let all_apps = all_apps.clone();
+        let shown = shown.clone();
+        move |q: &str| {
+            lb.remove_all();
+            let matches = launcher::search_apps(&all_apps, q, 60);
+            let mut s = shown.borrow_mut();
+            s.clear();
+            for m in matches {
+                s.push(m.clone());
+                let text = m.accessible_summary();
+                let lbl = Label::builder().label(&text).halign(Align::Start).wrap(true).build();
+                lbl.add_css_class("mintshell-row");
+                let row = ListBoxRow::builder().child(&lbl).build();
+                a11y::set_label(&row, &text);
+                lb.append(&row);
+            }
+            drop(s);
+            if let Some(first) = lb.row_at_index(0) {
+                lb.select_row(Some(&first));
+            }
+        }
+    };
+    populate("");
+
+    let launch_sel = {
+        let lb = lb.clone();
+        let shown = shown.clone();
+        let dlg_w = dlg.downgrade();
+        let target = target.clone();
+        let announce = announce.clone();
+        move || {
+            let Some(row) = lb.selected_row() else {
+                return;
+            };
+            let maybe = shown.borrow().get(row.index() as usize).cloned();
+            if let Some(app) = maybe {
+                if let Some(d) = dlg_w.upgrade() {
+                    d.close();
+                }
+                if let Err(e) = fs_ops::open_with_app(&app.path, &target) {
+                    announce(&e.to_string(), true);
+                }
+            }
+        }
+    };
+
+    {
+        let p = populate.clone();
+        search.connect_search_changed(move |e| p(&e.text()));
+    }
+    {
+        let l = launch_sel.clone();
+        lb.connect_row_activated(move |_, _| l());
+    }
+    {
+        let l = launch_sel.clone();
+        open_btn.connect_clicked(move |_| l());
+    }
+    {
+        let dlg_w = dlg.downgrade();
+        cancel_btn.connect_clicked(move |_| {
+            if let Some(d) = dlg_w.upgrade() {
+                d.close();
+            }
+        });
+    }
+    ui::attach_listbox_single_tab_stop(
+        &lb,
+        {
+            let s = search.clone();
+            move || {
+                s.grab_focus();
+            }
+        },
+        {
+            let c = cancel_btn.clone();
+            move || {
+                c.grab_focus();
+            }
+        },
+    );
+    attach_dialog_escape(&dlg);
+    dlg.present();
+    search.grab_focus();
+}
+
+fn show_recursive_search_dialog(
+    parent: &ApplicationWindow,
+    root_dir: PathBuf,
+    navigate_to: Rc<dyn Fn(PathBuf)>,
+    do_refresh: Rc<dyn Fn(bool, Option<PathBuf>)>,
+) {
+    let dlg = Window::builder()
+        .title(format!("Find in Subfolders — {}", root_dir.display()))
+        .transient_for(parent)
+        .modal(true)
+        .default_width(580)
+        .default_height(460)
+        .build();
+    a11y::set_label(&dlg, "Find in Subfolders");
+
+    let root = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(10)
+        .margin_top(16)
+        .margin_bottom(16)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+
+    let bar = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    let entry = SearchEntry::builder()
+        .hexpand(true)
+        .placeholder_text("File or folder name (press Enter to search)...")
+        .build();
+    a11y::set_label(&entry, "Search term");
+    let find_btn = Button::with_label("Search");
+    find_btn.add_css_class("suggested-action");
+    bar.append(&entry);
+    bar.append(&find_btn);
+
+    let status = Label::builder()
+        .label("Enter a name and press Enter or Search.")
+        .halign(Align::Start)
+        .accessible_role(AccessibleRole::Status)
+        .build();
+    status.add_css_class("mintshell-status");
+
+    let lb = ListBox::builder()
+        .selection_mode(SelectionMode::Single)
+        .activate_on_single_click(false)
+        .build();
+    a11y::set_label(&lb, "Search results");
+
+    let scroll = ScrolledWindow::builder()
+        .child(&lb)
+        .vexpand(true)
+        .hexpand(true)
+        .build();
+
+    let btns = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .halign(Align::End)
+        .build();
+    let close_btn = Button::with_label("Close");
+    let open_loc_btn = Button::with_label("Open Location");
+    btns.append(&close_btn);
+    btns.append(&open_loc_btn);
+
+    root.append(&bar);
+    root.append(&status);
+    root.append(&scroll);
+    root.append(&btns);
+    dlg.set_child(Some(&root));
+
+    let results: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let run_search = {
+        let entry = entry.clone();
+        let status = status.clone();
+        let lb = lb.clone();
+        let results = results.clone();
+        let root_dir = root_dir.clone();
+        move || {
+            let q = entry.text().to_string();
+            if q.trim().is_empty() {
+                return;
+            }
+            status.set_text("Searching subfolders...");
+            lb.remove_all();
+            let rd = root_dir.clone();
+            let lb_c = lb.clone();
+            let st_c = status.clone();
+            let res_c = results.clone();
+            ui::spawn_bg(
+                move || fs_ops::search_recursive(&rd, &q, 200, 10),
+                move |hits| {
+                    let count = hits.len();
+                    for h in &hits {
+                        let text = h.display().to_string();
+                        let lbl = Label::builder().label(&text).halign(Align::Start).wrap(true).build();
+                        lbl.add_css_class("mintshell-row");
+                        let row = ListBoxRow::builder().child(&lbl).build();
+                        a11y::set_label(&row, &text);
+                        lb_c.append(&row);
+                    }
+                    *res_c.borrow_mut() = hits;
+                    if let Some(first) = lb_c.row_at_index(0) {
+                        lb_c.select_row(Some(&first));
+                    }
+                    st_c.set_text(&format!(
+                        "{count} result{} found.",
+                        if count == 1 { "" } else { "s" }
+                    ));
+                },
+            );
+        }
+    };
+
+    let open_selected_hit = {
+        let lb = lb.clone();
+        let results = results.clone();
+        let dlg_w = dlg.downgrade();
+        let nav = navigate_to.clone();
+        let refr = do_refresh.clone();
+        move || {
+            let Some(row) = lb.selected_row() else {
+                return;
+            };
+            let maybe = results.borrow().get(row.index() as usize).cloned();
+            if let Some(p) = maybe {
+                let target_dir = if p.is_dir() {
+                    p.clone()
+                } else {
+                    p.parent().map(Path::to_path_buf).unwrap_or_else(|| p.clone())
+                };
+                if let Some(d) = dlg_w.upgrade() {
+                    d.close();
+                }
+                nav(target_dir);
+                if !p.is_dir() {
+                    refr(false, Some(p));
+                }
+            }
+        }
+    };
+
+    {
+        let r = run_search.clone();
+        entry.connect_activate(move |_| r());
+    }
+    {
+        let r = run_search.clone();
+        find_btn.connect_clicked(move |_| r());
+    }
+    {
+        let o = open_selected_hit.clone();
+        lb.connect_row_activated(move |_, _| o());
+    }
+    {
+        let o = open_selected_hit.clone();
+        open_loc_btn.connect_clicked(move |_| o());
+    }
+    {
+        let dlg_w = dlg.downgrade();
+        close_btn.connect_clicked(move |_| {
+            if let Some(d) = dlg_w.upgrade() {
+                d.close();
+            }
+        });
+    }
+    ui::attach_listbox_single_tab_stop(
+        &lb,
+        {
+            let fb = find_btn.clone();
+            move || {
+                fb.grab_focus();
+            }
+        },
+        {
+            let cb = close_btn.clone();
+            move || {
+                cb.grab_focus();
+            }
+        },
+    );
+    attach_dialog_escape(&dlg);
+    dlg.present();
+    entry.grab_focus();
 }

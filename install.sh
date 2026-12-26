@@ -121,6 +121,8 @@ data.setdefault("shortcuts", {
     "settings": "<Mod4>i",
     "lock": "<Mod4>l",
     "window_switcher": "<Mod4>Tab",
+    "task_manager": "<Control><Shift>Escape",
+    "clipboard": "<Mod4>v",
 })
 data["file_manager_cmd"] = cmd
 

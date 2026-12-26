@@ -15,7 +15,7 @@ use crate::audio::{self, VolumeStatus};
 use crate::config::AppConfig;
 use crate::launcher;
 use crate::network::{self, NetworkSnapshot, WifiNetwork};
-use crate::system_status::{self, SystemSnapshot};
+use crate::system_status::{self, BluetoothDevice, SystemSnapshot};
 use crate::tray::{self, TrayItem};
 use crate::ui;
 use crate::window_mgr;
@@ -179,17 +179,49 @@ pub fn open(app: &Application) {
     a11y::labelled_by(&vol_scale, &vol_status_label);
 
     let mute_btn = Button::with_label("Mute");
-    a11y::set_label(&mute_btn, "Mute or unmute output volume");
+    a11y::set_label(&mute_btn, "Mute or unmute speaker volume");
+
+    let mic_mute_btn = Button::with_label("Mute Mic");
+    a11y::set_label(&mic_mute_btn, "Mute or unmute microphone");
 
     let sound_settings_btn = Button::with_label("Sound Settings");
     a11y::set_description(&sound_settings_btn, "Open MATE Volume Control");
 
     vol_row.append(&vol_scale);
     vol_row.append(&mute_btn);
+    vol_row.append(&mic_mute_btn);
     vol_row.append(&sound_settings_btn);
+
+    let mic_status_label = Label::builder()
+        .label("Checking microphone...")
+        .halign(Align::Start)
+        .accessible_role(AccessibleRole::Status)
+        .build();
+    mic_status_label.add_css_class("mintshell-status");
 
     content.append(&vol_status_label);
     content.append(&vol_row);
+    content.append(&mic_status_label);
+    content.append(&Separator::new(Orientation::Horizontal));
+
+    // --- Display Brightness Section ---
+    content.append(&ui::make_heading("Display Brightness"));
+
+    let bright_label = Label::builder()
+        .label("Checking screen brightness...")
+        .halign(Align::Start)
+        .accessible_role(AccessibleRole::Status)
+        .build();
+    let bright_adj = Adjustment::new(50.0, 5.0, 100.0, 5.0, 10.0, 0.0);
+    let bright_scale = Scale::new(Orientation::Horizontal, Some(&bright_adj));
+    bright_scale.set_hexpand(true);
+    bright_scale.set_draw_value(true);
+    bright_scale.set_digits(0);
+    bright_scale.set_sensitive(false);
+    a11y::labelled_by(&bright_scale, &bright_label);
+
+    content.append(&bright_label);
+    content.append(&bright_scale);
     content.append(&Separator::new(Orientation::Horizontal));
 
     // --- Battery & Power Section ---
@@ -233,8 +265,19 @@ pub fn open(app: &Application) {
     bt_row.append(&bt_toggle_btn);
     bt_row.append(&bt_mgr_btn);
 
+    let bt_devices_list = ListBox::builder()
+        .selection_mode(SelectionMode::Single)
+        .activate_on_single_click(false)
+        .build();
+    a11y::set_label(&bt_devices_list, "Paired Bluetooth devices");
+    a11y::set_description(
+        &bt_devices_list,
+        "Single Tab stop. Use Up and Down arrows to select a paired device, Enter to connect or disconnect.",
+    );
+
     content.append(&bt_label);
     content.append(&bt_row);
+    content.append(&bt_devices_list);
     content.append(&Separator::new(Orientation::Horizontal));
 
     // --- Notification Area / System Tray Items Section ---
@@ -291,14 +334,21 @@ pub fn open(app: &Application) {
     let tray_items_vec: Rc<RefCell<Vec<TrayItem>>> = Rc::new(RefCell::new(Vec::new()));
     let bt_adapter_path: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let bt_powered: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let bt_devices_vec: Rc<RefCell<Vec<BluetoothDevice>>> = Rc::new(RefCell::new(Vec::new()));
+    let bright_device: Rc<RefCell<(String, u32)>> = Rc::new(RefCell::new((String::new(), 0)));
     let updating_vol_slider: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let updating_bright_slider: Rc<Cell<bool>> = Rc::new(Cell::new(false));
 
     let announce = {
         let lbl = announcement_label.clone();
+        let win_w = window.downgrade();
         move |msg: &str, urgent: bool| {
             lbl.set_text(msg);
             if urgent {
                 a11y::announce_assertive(&lbl, msg);
+                if let Some(w) = win_w.upgrade() {
+                    ui::show_error_dialog(&w, "Quick Settings Error", msg, || {});
+                }
             } else {
                 a11y::announce_polite(&lbl, msg);
             }
@@ -382,22 +432,75 @@ pub fn open(app: &Application) {
 
     let apply_volume = {
         let vol_status_label = vol_status_label.clone();
+        let mic_status_label = mic_status_label.clone();
         let vol_scale = vol_scale.clone();
         let mute_btn = mute_btn.clone();
+        let mic_mute_btn = mic_mute_btn.clone();
         let updating = updating_vol_slider.clone();
         move |vol: VolumeStatus| {
             vol_status_label.set_text(&vol.summary_text());
+            mic_status_label.set_text(&vol.mic_summary_text());
             vol_scale.set_sensitive(vol.available);
             mute_btn.set_sensitive(vol.available);
+            mic_mute_btn.set_sensitive(vol.mic_available);
             updating.set(true);
             vol_scale.set_value(vol.percent as f64);
             updating.set(false);
             if vol.muted {
                 mute_btn.set_label("Unmute");
-                a11y::set_label(&mute_btn, "Audio is muted. Activate to unmute.");
+                a11y::set_label(&mute_btn, "Speaker is muted. Activate to unmute.");
             } else {
                 mute_btn.set_label("Mute");
-                a11y::set_label(&mute_btn, "Audio is unmuted. Activate to mute.");
+                a11y::set_label(&mute_btn, "Speaker is unmuted. Activate to mute.");
+            }
+            if vol.mic_muted {
+                mic_mute_btn.set_label("Unmute Mic");
+                a11y::set_label(&mic_mute_btn, "Microphone is muted. Activate to unmute.");
+            } else {
+                mic_mute_btn.set_label("Mute Mic");
+                a11y::set_label(&mic_mute_btn, "Microphone is active. Activate to mute.");
+            }
+        }
+    };
+
+    let apply_bt_devices = {
+        let bt_devices_list = bt_devices_list.clone();
+        let bt_devices_vec = bt_devices_vec.clone();
+        move |devices: Vec<BluetoothDevice>| {
+            bt_devices_list.remove_all();
+            let mut stored = bt_devices_vec.borrow_mut();
+            stored.clear();
+            if devices.is_empty() {
+                drop(stored);
+                let lbl = Label::builder()
+                    .label("No paired Bluetooth devices.")
+                    .halign(Align::Start)
+                    .build();
+                lbl.add_css_class("mintshell-row");
+                let row = ListBoxRow::builder()
+                    .child(&lbl)
+                    .selectable(false)
+                    .activatable(false)
+                    .build();
+                a11y::set_label(&row, "No paired Bluetooth devices.");
+                bt_devices_list.append(&row);
+                return;
+            }
+            for dev in &devices {
+                stored.push(dev.clone());
+            }
+            drop(stored);
+            for dev in &devices {
+                let text = dev.accessible_label();
+                let lbl = Label::builder()
+                    .label(&text)
+                    .halign(Align::Start)
+                    .wrap(true)
+                    .build();
+                lbl.add_css_class("mintshell-row");
+                let row = ListBoxRow::builder().child(&lbl).build();
+                a11y::set_label(&row, &text);
+                bt_devices_list.append(&row);
             }
         }
     };
@@ -405,13 +508,30 @@ pub fn open(app: &Application) {
     let apply_system = {
         let battery_label = battery_label.clone();
         let power_profile_row = power_profile_row.clone();
+        let bright_label = bright_label.clone();
+        let bright_scale = bright_scale.clone();
+        let bright_device = bright_device.clone();
+        let updating_bright = updating_bright_slider.clone();
         let bt_label = bt_label.clone();
         let bt_toggle_btn = bt_toggle_btn.clone();
         let bt_adapter_path = bt_adapter_path.clone();
         let bt_powered = bt_powered.clone();
+        let apply_bt_devices = apply_bt_devices.clone();
         let announce = announce.clone();
         move |sys: SystemSnapshot| {
             battery_label.set_text(&sys.battery.summary_text());
+
+            bright_label.set_text(&sys.brightness.summary_text());
+            bright_scale.set_sensitive(sys.brightness.available);
+            *bright_device.borrow_mut() = (
+                sys.brightness.device_name.clone(),
+                sys.brightness.max_raw,
+            );
+            if sys.brightness.available {
+                updating_bright.set(true);
+                bright_scale.set_value(sys.brightness.percent as f64);
+                updating_bright.set(false);
+            }
 
             while let Some(child) = power_profile_row.first_child() {
                 power_profile_row.remove(&child);
@@ -479,6 +599,7 @@ pub fn open(app: &Application) {
             } else {
                 bt_toggle_btn.set_label("Turn Bluetooth On");
             }
+            apply_bt_devices(sys.bluetooth.devices);
         }
     };
 
@@ -712,6 +833,83 @@ pub fn open(app: &Application) {
         });
     }
     {
+        let apply_volume = apply_volume.clone();
+        let announce = announce.clone();
+        mic_mute_btn.connect_clicked(move |_| {
+            let apply_volume = apply_volume.clone();
+            let announce = announce.clone();
+            ui::spawn_bg(audio::toggle_mic_mute, move |res| match res {
+                Ok(vol) => {
+                    let s = vol.mic_summary_text();
+                    apply_volume(vol);
+                    announce(&s, false);
+                }
+                Err(e) => announce(&e.to_string(), true),
+            });
+        });
+    }
+    {
+        let updating_bright = updating_bright_slider.clone();
+        let bright_device = bright_device.clone();
+        let bright_label = bright_label.clone();
+        let announce = announce.clone();
+        bright_scale.connect_value_changed(move |scale| {
+            if updating_bright.get() {
+                return;
+            }
+            let (dev, max_raw) = bright_device.borrow().clone();
+            if dev.is_empty() || max_raw == 0 {
+                return;
+            }
+            let pct = scale.value().round().clamp(5.0, 100.0) as u8;
+            let bl = bright_label.clone();
+            let an = announce.clone();
+            ui::spawn_bg(
+                move || system_status::set_brightness(&dev, max_raw, pct),
+                move |res| match res {
+                    Ok(st) => {
+                        bl.set_text(&st.summary_text());
+                    }
+                    Err(e) => an(&e.to_string(), true),
+                },
+            );
+        });
+    }
+    {
+        let bt_devices_vec = bt_devices_vec.clone();
+        let apply_bt_devices = apply_bt_devices.clone();
+        let announce = announce.clone();
+        bt_devices_list.connect_row_activated(move |_, row| {
+            let maybe = bt_devices_vec.borrow().get(row.index() as usize).cloned();
+            let Some(dev) = maybe else {
+                return;
+            };
+            let target_connect = !dev.connected;
+            let an = announce.clone();
+            let abd = apply_bt_devices.clone();
+            an(
+                &format!(
+                    "{} {}...",
+                    if target_connect { "Connecting to" } else { "Disconnecting" },
+                    dev.name
+                ),
+                false,
+            );
+            ui::spawn_bg(
+                move || {
+                    system_status::set_bluetooth_device_connected(&dev.path, &dev.name, target_connect)
+                },
+                move |res| match res {
+                    Ok((st, msg)) => {
+                        abd(st.devices);
+                        an(&msg, false);
+                    }
+                    Err(e) => an(&e.to_string(), true),
+                },
+            );
+        });
+    }
+    {
         let announce = announce.clone();
         sound_settings_btn.connect_clicked(move |_| {
             if let Err(e) = launcher::launch_direct_command("mate-volume-control") {
@@ -873,12 +1071,27 @@ pub fn open(app: &Application) {
         },
     );
     ui::attach_listbox_single_tab_stop(
-        &tray_list,
+        &bt_devices_list,
         {
             let bm = bt_mgr_btn.clone();
             let bt = bt_toggle_btn.clone();
             move || {
                 ui::focus_first_sensitive(&[bm.clone().upcast(), bt.clone().upcast()]);
+            }
+        },
+        {
+            let tl = tray_list.clone();
+            move || {
+                ui::focus_list_active_row(&tl);
+            }
+        },
+    );
+    ui::attach_listbox_single_tab_stop(
+        &tray_list,
+        {
+            let bdl = bt_devices_list.clone();
+            move || {
+                ui::focus_list_active_row(&bdl);
             }
         },
         {

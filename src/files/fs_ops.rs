@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
 
 use crate::error::{AppError, AppResult};
-use crate::files::{FileItem, SidebarPlace, SortColumn, SortOrder, archive};
+use crate::files::{FileItem, SidebarPlace, SortColumn, SortOrder, TrashEntry, archive};
 use crate::log_info;
 
 pub fn home_dir() -> PathBuf {
@@ -20,6 +20,7 @@ pub fn sidebar_places() -> Vec<SidebarPlace> {
     let mut places = vec![SidebarPlace {
         label: "Home".to_string(),
         path: home.clone(),
+        is_trash: false,
     }];
 
     for folder in ["Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos"] {
@@ -28,13 +29,25 @@ pub fn sidebar_places() -> Vec<SidebarPlace> {
             places.push(SidebarPlace {
                 label: folder.to_string(),
                 path: p,
+                is_trash: false,
             });
         }
     }
 
     places.push(SidebarPlace {
-        label: "Computer (/)".to_string(),
+        label: "Recycle Bin".to_string(),
+        path: trash_files_dir(),
+        is_trash: true,
+    });
+
+    let root_label = match drive_space_label(Path::new("/")) {
+        Some(sp) => format!("Computer (/) — {sp}"),
+        None => "Computer (/)".to_string(),
+    };
+    places.push(SidebarPlace {
+        label: root_label,
         path: PathBuf::from("/"),
+        is_trash: false,
     });
 
     // Discover mounted removable/extra drives (Windows "This PC" equivalent).
@@ -58,15 +71,198 @@ pub fn sidebar_places() -> Vec<SidebarPlace> {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| m.display().to_string());
+                let label = match drive_space_label(&m) {
+                    Some(sp) => format!("Drive: {name} — {sp}"),
+                    None => format!("Drive: {name}"),
+                };
                 places.push(SidebarPlace {
-                    label: format!("Drive: {name}"),
+                    label,
                     path: m,
+                    is_trash: false,
                 });
             }
         }
     }
 
     places
+}
+
+pub fn drive_space_label(path: &Path) -> Option<String> {
+    let out = Command::new("df")
+        .args(["-B1", "--output=avail,size"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_df_avail_total(&text).map(|(avail, total)| {
+        format!("{} free of {}", format_size(avail), format_size(total))
+    })
+}
+
+pub fn parse_df_avail_total(output: &str) -> Option<(u64, u64)> {
+    let line = output.lines().nth(1)?;
+    let mut parts = line.split_whitespace();
+    let avail = parts.next()?.parse::<u64>().ok()?;
+    let total = parts.next()?.parse::<u64>().ok()?;
+    if total == 0 {
+        return None;
+    }
+    Some((avail, total))
+}
+
+pub fn trash_root_dir() -> PathBuf {
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("Trash");
+    }
+    home_dir().join(".local/share/Trash")
+}
+
+pub fn trash_files_dir() -> PathBuf {
+    trash_root_dir().join("files")
+}
+
+pub fn trash_info_dir() -> PathBuf {
+    trash_root_dir().join("info")
+}
+
+pub fn list_trash() -> Vec<TrashEntry> {
+    let files_dir = trash_files_dir();
+    let info_dir = trash_info_dir();
+    let Ok(rd) = fs::read_dir(&files_dir) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for item in rd.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        let file_path = item.path();
+        let info_path = info_dir.join(format!("{name}.trashinfo"));
+        let info_raw = fs::read_to_string(&info_path).unwrap_or_default();
+        let (orig, deleted_at) = parse_trashinfo(&info_raw, &home_dir());
+        let meta = fs::symlink_metadata(&file_path).ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size_bytes = if is_dir {
+            0
+        } else {
+            meta.as_ref().map(|m| m.len()).unwrap_or(0)
+        };
+        entries.push(TrashEntry {
+            name,
+            trash_file_path: file_path,
+            trash_info_path: info_path,
+            original_path: orig,
+            deleted_at,
+            is_dir,
+            size_bytes,
+        });
+    }
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    entries
+}
+
+pub fn parse_trashinfo(content: &str, fallback_dir: &Path) -> (PathBuf, String) {
+    let mut path = None;
+    let mut deleted = String::new();
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("Path=") {
+            path = crate::files::parse_dir_arg_raw_str(rest.trim());
+        } else if let Some(rest) = line.strip_prefix("DeletionDate=") {
+            deleted = rest.trim().replace('T', " ");
+        }
+    }
+    (
+        path.unwrap_or_else(|| fallback_dir.to_path_buf()),
+        deleted,
+    )
+}
+
+pub fn restore_trash_entry(entry: &TrashEntry) -> AppResult<PathBuf> {
+    let dest = if entry.original_path.exists() {
+        let parent = entry.original_path.parent().unwrap_or_else(|| Path::new("/"));
+        unique_copy_path(parent, &entry.original_path)
+    } else {
+        entry.original_path.clone()
+    };
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    move_single(&entry.trash_file_path, &dest)?;
+    let _ = fs::remove_file(&entry.trash_info_path);
+    log_info!("files", "Restored trash item to {}", dest.display());
+    Ok(dest)
+}
+
+pub fn delete_trash_entry(entry: &TrashEntry) -> AppResult<()> {
+    delete_permanently(&[entry.trash_file_path.clone()])?;
+    let _ = fs::remove_file(&entry.trash_info_path);
+    Ok(())
+}
+
+pub fn empty_trash() -> AppResult<usize> {
+    let entries = list_trash();
+    let mut count = 0usize;
+    for e in entries {
+        delete_trash_entry(&e)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Searches `root` recursively (case-insensitive substring), bounded for responsiveness.
+pub fn search_recursive(root: &Path, query: &str, max_results: usize, max_depth: usize) -> Vec<PathBuf> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut visited = 0usize;
+    const MAX_VISITED: usize = 40_000;
+
+    while let Some((dir, depth)) = stack.pop() {
+        if results.len() >= max_results || visited >= MAX_VISITED {
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if results.len() >= max_results || visited >= MAX_VISITED {
+                break;
+            }
+            visited += 1;
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.to_ascii_lowercase().contains(&q) {
+                results.push(p.clone());
+            }
+            if depth < max_depth
+                && let Ok(ft) = entry.file_type()
+                && ft.is_dir()
+            {
+                stack.push((p, depth + 1));
+            }
+        }
+    }
+    results.sort();
+    results
+}
+
+pub fn open_with_app(desktop_file: &Path, target: &Path) -> AppResult<()> {
+    Command::new("gio")
+        .arg("launch")
+        .arg(desktop_file)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| AppError::Launch(format!("Could not launch application: {e}")))?;
+    Ok(())
 }
 
 pub fn list_directory(
@@ -666,5 +862,28 @@ mod tests {
             classify_file_type(Path::new("archive.tar.gz"), false),
             "Compressed archive"
         );
+    }
+
+    #[test]
+    fn parses_df_and_trashinfo_and_searches_recursively() {
+        assert_eq!(
+            parse_df_avail_total("      Avail        Size\n66211549184 107373129728\n"),
+            Some((66_211_549_184, 107_373_129_728))
+        );
+        let (orig, del) = parse_trashinfo(
+            "[Trash Info]\nPath=/tmp/My%20File.txt\nDeletionDate=2026-12-26T05:30:00\n",
+            Path::new("/tmp"),
+        );
+        assert_eq!(orig, PathBuf::from("/tmp/My File.txt"));
+        assert_eq!(del, "2026-12-26 05:30:00");
+
+        let dir = mk_tmp("recsearch");
+        let sub = dir.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("NeedleDoc.txt"), b"x").unwrap();
+        let hits = search_recursive(&dir, "needle", 50, 5);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].ends_with("NeedleDoc.txt"));
+        let _ = fs::remove_dir_all(dir);
     }
 }

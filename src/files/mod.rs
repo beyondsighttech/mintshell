@@ -75,6 +75,38 @@ impl FileItem {
 pub struct SidebarPlace {
     pub label: String,
     pub path: PathBuf,
+    pub is_trash: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrashEntry {
+    pub name: String,
+    pub trash_file_path: PathBuf,
+    pub trash_info_path: PathBuf,
+    pub original_path: PathBuf,
+    pub deleted_at: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+impl TrashEntry {
+    pub fn accessible_label(&self) -> String {
+        let kind = if self.is_dir { "Folder" } else { "File" };
+        let size = if self.is_dir {
+            String::new()
+        } else {
+            format!(", {}", fs_ops::format_size(self.size_bytes))
+        };
+        let orig = self.original_path.display();
+        if self.deleted_at.is_empty() {
+            format!("{}, {kind}{size}, Originally {orig}", self.name)
+        } else {
+            format!(
+                "{}, {kind}{size}, Deleted {}, Originally {orig}",
+                self.name, self.deleted_at
+            )
+        }
+    }
 }
 
 pub fn open(app: &gtk4::Application, initial_path: Option<PathBuf>) {
@@ -107,6 +139,14 @@ pub fn parse_dir_arg(raw: &str) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+pub(crate) fn parse_dir_arg_raw_str(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode(raw);
+    Some(PathBuf::from(decoded))
 }
 
 fn percent_decode(input: &str) -> String {

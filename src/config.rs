@@ -31,6 +31,8 @@ impl Default for AppConfig {
         shortcuts.insert("settings".to_string(), "<Mod4>i".to_string());
         shortcuts.insert("lock".to_string(), "<Mod4>l".to_string());
         shortcuts.insert("window_switcher".to_string(), "<Mod4>Tab".to_string());
+        shortcuts.insert("task_manager".to_string(), "<Control><Shift>Escape".to_string());
+        shortcuts.insert("clipboard".to_string(), "<Mod4>v".to_string());
 
         Self {
             file_manager_cmd: "caja".to_string(),

@@ -201,6 +201,18 @@ pub fn desired_shortcuts(cfg: &AppConfig) -> Vec<ShortcutTarget> {
             binding: get("window_switcher", "<Mod4>Tab"),
             action_cmd: format!("{bin} window-switcher"),
         },
+        ShortcutTarget {
+            id: "task_manager",
+            label: "MintShell: Task Manager",
+            binding: get("task_manager", "<Control><Shift>Escape"),
+            action_cmd: format!("{bin} task-manager"),
+        },
+        ShortcutTarget {
+            id: "clipboard",
+            label: "MintShell: Clipboard History",
+            binding: get("clipboard", "<Mod4>v"),
+            action_cmd: format!("{bin} clipboard"),
+        },
     ]
 }
 

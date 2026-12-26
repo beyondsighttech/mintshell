@@ -1,11 +1,13 @@
 mod a11y;
 mod audio;
+mod clipboard;
 mod config;
 mod error;
 mod files;
 mod launcher;
 mod logging;
 mod network;
+mod proc_mgr;
 mod shortcuts;
 mod system_status;
 mod tray;
@@ -114,6 +116,8 @@ fn dispatch_ui(app: &Application, mode: &str, extra_path: Option<std::path::Path
         "window-switcher" | "switcher" => ui::window_switcher::open(app),
         "quick-settings" | "tray" | "qs" => ui::quick_settings::open(app),
         "files" | "explorer" => files::open(app, extra_path),
+        "task-manager" | "tasks" => ui::task_manager::open(app),
+        "clipboard" | "clip" => ui::clipboard_ui::open(app),
         other => {
             log_warn!("main", "Unknown UI command '{other}', opening Quick Settings");
             ui::quick_settings::open(app);
@@ -223,6 +227,8 @@ COMMANDS:
   quick-settings     Open Quick Settings & Notification Area (Super+B)
   window-switcher    Open the Accessible Window Switcher (Super+Tab)
   files [PATH]       Open MintShell Files (classic Windows-style explorer)
+  task-manager       Open Accessible Task Manager (Ctrl+Shift+Esc)
+  clipboard          Open Clipboard History (Super+V)
   show-desktop       Toggle Show Desktop / restore windows (Super+D)
   lock               Lock the screen via MATE ScreenSaver (Super+L)
   shortcuts status   Inspect existing MATE shortcuts and conflicts
