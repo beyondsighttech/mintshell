@@ -302,7 +302,11 @@ pub fn list_archive_contents(archive_path: &Path, limit: usize) -> AppResult<Vec
         stdout
             .lines()
             .filter_map(|l| {
-                let name = if l.len() > 53 { l[53..].trim() } else { l.trim() };
+                let name = if l.len() > 53 && l.is_char_boundary(53) {
+                    l[53..].trim()
+                } else {
+                    l.trim()
+                };
                 if name.is_empty() {
                     None
                 } else {

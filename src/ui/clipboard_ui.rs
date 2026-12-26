@@ -263,9 +263,12 @@ pub fn open(app: &Application) {
             if let Ok(Some(gstr)) = res {
                 let text = gstr.to_string();
                 if let Ok(updated) = clipboard::push_clip(&text) {
-                    *items_c.borrow_mut() = updated;
-                    render_c();
-                    ui::focus_list_active_row(&lb_c);
+                    let changed = *items_c.borrow() != updated;
+                    if changed {
+                        *items_c.borrow_mut() = updated;
+                        render_c();
+                        ui::focus_list_active_row(&lb_c);
+                    }
                 }
             }
         });

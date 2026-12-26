@@ -169,7 +169,14 @@ pub fn parse_trashinfo(content: &str, fallback_dir: &Path) -> (PathBuf, String) 
     let mut deleted = String::new();
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix("Path=") {
-            path = crate::files::parse_dir_arg_raw_str(rest.trim());
+            if let Some(parsed) = crate::files::parse_dir_arg_raw_str(rest.trim()) {
+                // XDG Trash allows relative paths for non-home volumes; resolve safely under fallback_dir.
+                path = Some(if parsed.is_absolute() {
+                    parsed
+                } else {
+                    fallback_dir.join(parsed)
+                });
+            }
         } else if let Some(rest) = line.strip_prefix("DeletionDate=") {
             deleted = rest.trim().replace('T', " ");
         }
@@ -559,8 +566,9 @@ fn move_single(src: &Path, dst: &Path) -> AppResult<()> {
         Ok(()) => Ok(()),
         // Cross-device move (EXDEV = 18, e.g., BitLocker/NTFS <-> ext4).
         Err(e) if e.raw_os_error() == Some(18) => {
+            let meta = fs::symlink_metadata(src)?;
             copy_recursive(src, dst)?;
-            if src.is_dir() {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
                 fs::remove_dir_all(src)?;
             } else {
                 fs::remove_file(src)?;
@@ -876,6 +884,8 @@ mod tests {
         );
         assert_eq!(orig, PathBuf::from("/tmp/My File.txt"));
         assert_eq!(del, "2026-12-26 05:30:00");
+        let (rel_orig, _) = parse_trashinfo("[Trash Info]\nPath=docs/a.txt\n", Path::new("/home/u"));
+        assert_eq!(rel_orig, PathBuf::from("/home/u/docs/a.txt"));
 
         let dir = mk_tmp("recsearch");
         let sub = dir.join("nested");

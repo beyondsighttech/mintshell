@@ -220,6 +220,7 @@ pub fn open(app: &Application) {
                 .halign(Align::End)
                 .build();
             let cancel_btn = Button::with_label("Cancel");
+            a11y::described_by(&cancel_btn, &lbl);
             let confirm_btn = Button::with_label(if force { "Force End" } else { "End Task" });
             if force {
                 confirm_btn.add_css_class("destructive-action");

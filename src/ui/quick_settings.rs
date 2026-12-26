@@ -794,26 +794,43 @@ pub fn open(app: &Application) {
     }
     {
         let updating = updating_vol_slider.clone();
-        let apply_volume = apply_volume.clone();
+        let vol_req_gen = Rc::new(Cell::new(0u64));
+        let vol_status_label = vol_status_label.clone();
         let announce = announce.clone();
         vol_scale.connect_value_changed(move |scale| {
             if updating.get() {
                 return;
             }
             let target = scale.value().round().clamp(0.0, 100.0) as u8;
-            let apply_volume = apply_volume.clone();
+            let generation = vol_req_gen.get().wrapping_add(1);
+            vol_req_gen.set(generation);
+            let vol_req_gen_c = vol_req_gen.clone();
+            let vsl = vol_status_label.clone();
             let announce = announce.clone();
-            ui::spawn_bg(
-                move || audio::set_volume(target),
-                move |res| match res {
-                    Ok(vol) => {
-                        let s = vol.summary_text();
-                        apply_volume(vol);
-                        announce(&s, false);
-                    }
-                    Err(e) => announce(&e.to_string(), true),
-                },
-            );
+            vsl.set_text(&format!("Speaker volume {target}%"));
+            // Debounce rapid arrow-key repeats and ignore stale replies so the slider never snaps back.
+            gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(80), move || {
+                if vol_req_gen_c.get() != generation {
+                    return;
+                }
+                let vol_req_gen_d = vol_req_gen_c.clone();
+                ui::spawn_bg(
+                    move || audio::set_volume(target),
+                    move |res| {
+                        if vol_req_gen_d.get() != generation {
+                            return;
+                        }
+                        match res {
+                            Ok(vol) => {
+                                let s = vol.summary_text();
+                                vsl.set_text(&s);
+                                announce(&s, false);
+                            }
+                            Err(e) => announce(&e.to_string(), true),
+                        }
+                    },
+                );
+            });
         });
     }
     {
@@ -850,6 +867,7 @@ pub fn open(app: &Application) {
     }
     {
         let updating_bright = updating_bright_slider.clone();
+        let bright_req_gen = Rc::new(Cell::new(0u64));
         let bright_device = bright_device.clone();
         let bright_label = bright_label.clone();
         let announce = announce.clone();
@@ -862,17 +880,32 @@ pub fn open(app: &Application) {
                 return;
             }
             let pct = scale.value().round().clamp(5.0, 100.0) as u8;
+            let generation = bright_req_gen.get().wrapping_add(1);
+            bright_req_gen.set(generation);
+            let bright_req_gen_c = bright_req_gen.clone();
             let bl = bright_label.clone();
             let an = announce.clone();
-            ui::spawn_bg(
-                move || system_status::set_brightness(&dev, max_raw, pct),
-                move |res| match res {
-                    Ok(st) => {
-                        bl.set_text(&st.summary_text());
-                    }
-                    Err(e) => an(&e.to_string(), true),
-                },
-            );
+            bl.set_text(&format!("Screen brightness {pct}%"));
+            gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(80), move || {
+                if bright_req_gen_c.get() != generation {
+                    return;
+                }
+                let bright_req_gen_d = bright_req_gen_c.clone();
+                ui::spawn_bg(
+                    move || system_status::set_brightness(&dev, max_raw, pct),
+                    move |res| {
+                        if bright_req_gen_d.get() != generation {
+                            return;
+                        }
+                        match res {
+                            Ok(st) => {
+                                bl.set_text(&st.summary_text());
+                            }
+                            Err(e) => an(&e.to_string(), true),
+                        }
+                    },
+                );
+            });
         });
     }
     {
@@ -922,6 +955,7 @@ pub fn open(app: &Application) {
         let bt_powered = bt_powered.clone();
         let bt_label = bt_label.clone();
         let bt_toggle_btn = bt_toggle_btn.clone();
+        let apply_bt_devices = apply_bt_devices.clone();
         let announce = announce.clone();
         bt_toggle_btn.clone().connect_clicked(move |_| {
             let Some(path) = bt_adapter_path.borrow().clone() else {
@@ -932,6 +966,7 @@ pub fn open(app: &Application) {
             let bt_label = bt_label.clone();
             let bt_toggle_btn = bt_toggle_btn.clone();
             let bt_powered = bt_powered.clone();
+            let apply_bt_devices = apply_bt_devices.clone();
             let announce = announce.clone();
             ui::spawn_bg(
                 move || system_status::set_bluetooth_powered(&path, target),
@@ -945,6 +980,7 @@ pub fn open(app: &Application) {
                         } else {
                             "Turn Bluetooth On"
                         });
+                        apply_bt_devices(st.devices);
                         announce(&summary, false);
                     }
                     Err(e) => announce(&e.to_string(), true),
@@ -1169,6 +1205,7 @@ fn show_password_dialog<A, N>(
         .halign(Align::Start)
         .wrap(true)
         .build();
+    a11y::described_by(&dlg, &prompt);
 
     let pw_entry = PasswordEntry::builder()
         .show_peek_icon(true)
@@ -1292,6 +1329,7 @@ fn show_disconnect_confirm<A, N>(
         .halign(Align::Start)
         .wrap(true)
         .build();
+    a11y::described_by(&dlg, &msg);
 
     let btn_row = GtkBox::builder()
         .orientation(Orientation::Horizontal)
@@ -1299,6 +1337,7 @@ fn show_disconnect_confirm<A, N>(
         .halign(Align::End)
         .build();
     let cancel_btn = Button::with_label("Cancel");
+    a11y::described_by(&cancel_btn, &msg);
     let confirm_btn = Button::with_label("Disconnect");
     confirm_btn.add_css_class("destructive-action");
     btn_row.append(&cancel_btn);

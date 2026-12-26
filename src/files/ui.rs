@@ -23,10 +23,16 @@ use crate::files::{
 use crate::launcher;
 use crate::ui;
 
+#[derive(Debug, Clone)]
+struct HistoryEntry {
+    path: PathBuf,
+    is_trash: bool,
+}
+
 struct ExplorerState {
     current_dir: PathBuf,
-    back_stack: Vec<PathBuf>,
-    forward_stack: Vec<PathBuf>,
+    back_stack: Vec<HistoryEntry>,
+    forward_stack: Vec<HistoryEntry>,
     items: Vec<FileItem>,
     in_trash: bool,
     trash_items: Vec<TrashEntry>,
@@ -528,10 +534,11 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
             {
                 let mut st = state.borrow_mut();
                 if st.in_trash || st.current_dir != dest {
-                    if !st.in_trash {
-                        let old = st.current_dir.clone();
-                        st.back_stack.push(old);
-                    }
+                    let prev = HistoryEntry {
+                        path: st.current_dir.clone(),
+                        is_trash: st.in_trash,
+                    };
+                    st.back_stack.push(prev);
                     st.forward_stack.clear();
                     st.in_trash = false;
                     st.current_dir = dest;
@@ -551,8 +558,11 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
             {
                 let mut st = state.borrow_mut();
                 if !st.in_trash {
-                    let old = st.current_dir.clone();
-                    st.back_stack.push(old);
+                    let prev = HistoryEntry {
+                        path: st.current_dir.clone(),
+                        is_trash: false,
+                    };
+                    st.back_stack.push(prev);
                     st.forward_stack.clear();
                     st.in_trash = true;
                 }
@@ -736,9 +746,13 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
             let changed = {
                 let mut st = state.borrow_mut();
                 if let Some(prev) = st.back_stack.pop() {
-                    let cur = st.current_dir.clone();
+                    let cur = HistoryEntry {
+                        path: st.current_dir.clone(),
+                        is_trash: st.in_trash,
+                    };
                     st.forward_stack.push(cur);
-                    st.current_dir = prev;
+                    st.current_dir = prev.path;
+                    st.in_trash = prev.is_trash;
                     true
                 } else {
                     false
@@ -757,9 +771,13 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
             let changed = {
                 let mut st = state.borrow_mut();
                 if let Some(next) = st.forward_stack.pop() {
-                    let cur = st.current_dir.clone();
+                    let cur = HistoryEntry {
+                        path: st.current_dir.clone(),
+                        is_trash: st.in_trash,
+                    };
                     st.back_stack.push(cur);
-                    st.current_dir = next;
+                    st.current_dir = next.path;
+                    st.in_trash = next.is_trash;
                     true
                 } else {
                     false
@@ -775,7 +793,13 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         let state = state.clone();
         let navigate_to = navigate_to.clone();
         Rc::new(move || {
-            let parent = state.borrow().current_dir.parent().map(Path::to_path_buf);
+            let (in_trash, parent) = {
+                let st = state.borrow();
+                (st.in_trash, st.current_dir.parent().map(Path::to_path_buf))
+            };
+            if in_trash {
+                return;
+            }
             if let Some(p) = parent {
                 navigate_to(p);
             }
@@ -816,10 +840,14 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         let do_refresh = do_refresh.clone();
         let announce_status = announce_status.clone();
         Rc::new(move || {
-            let (clip, dest) = {
+            let (in_trash, clip, dest) = {
                 let st = state.borrow();
-                (st.clipboard.clone(), st.current_dir.clone())
+                (st.in_trash, st.clipboard.clone(), st.current_dir.clone())
             };
+            if in_trash {
+                announce_status("Cannot paste inside Recycle Bin. Open a folder first.", true);
+                return;
+            }
             let Some(clip) = clip.filter(|c| !c.paths.is_empty()) else {
                 announce_status("Clipboard is empty.", true);
                 return;
@@ -889,10 +917,60 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
 
     let do_perm_delete = {
         let window = window.clone();
+        let state = state.clone();
+        let file_list = file_list.clone();
         let selected_paths = selected_paths.clone();
         let do_refresh = do_refresh.clone();
         let announce_status = announce_status.clone();
         Rc::new(move || {
+            if state.borrow().in_trash {
+                let entries: Vec<TrashEntry> = {
+                    let st = state.borrow();
+                    file_list
+                        .selected_rows()
+                        .into_iter()
+                        .filter_map(|r| st.trash_items.get(r.index() as usize).cloned())
+                        .collect()
+                };
+                if entries.is_empty() {
+                    announce_status("Select an item in Recycle Bin to delete permanently.", true);
+                    return;
+                }
+                let summary = if entries.len() == 1 {
+                    format!(
+                        "Permanently delete '{}' from Recycle Bin? This cannot be undone.",
+                        entries[0].name
+                    )
+                } else {
+                    format!(
+                        "Permanently delete {} items from Recycle Bin? This cannot be undone.",
+                        entries.len()
+                    )
+                };
+                let do_refresh_c = do_refresh.clone();
+                let announce_c = announce_status.clone();
+                show_confirm_dialog(&window, "Delete Permanently", &summary, "Delete", true, move || {
+                    let entries = entries.clone();
+                    let do_refresh_d = do_refresh_c.clone();
+                    let announce_d = announce_c.clone();
+                    ui::spawn_bg(
+                        move || {
+                            for e in &entries {
+                                fs_ops::delete_trash_entry(e)?;
+                            }
+                            Ok::<usize, AppError>(entries.len())
+                        },
+                        move |res| match res {
+                            Ok(n) => {
+                                do_refresh_d(false, None);
+                                announce_d(&format!("Permanently deleted {n} item(s) from Recycle Bin."), false);
+                            }
+                            Err(e) => announce_d(&e.to_string(), true),
+                        },
+                    );
+                });
+                return;
+            }
             let paths = selected_paths();
             if paths.is_empty() {
                 announce_status("Select an item to delete permanently.", true);
@@ -935,7 +1013,14 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         let do_refresh = do_refresh.clone();
         let announce_status = announce_status.clone();
         Rc::new(move || {
-            let parent = state.borrow().current_dir.clone();
+            let (in_trash, parent) = {
+                let st = state.borrow();
+                (st.in_trash, st.current_dir.clone())
+            };
+            if in_trash {
+                announce_status("Cannot create folders inside Recycle Bin.", true);
+                return;
+            }
             let default_name = fs_ops::default_new_folder_name(&parent);
             let do_refresh_c = do_refresh.clone();
             let announce_c = announce_status.clone();
@@ -962,7 +1047,14 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         let do_refresh = do_refresh.clone();
         let announce_status = announce_status.clone();
         Rc::new(move || {
-            let parent = state.borrow().current_dir.clone();
+            let (in_trash, parent) = {
+                let st = state.borrow();
+                (st.in_trash, st.current_dir.clone())
+            };
+            if in_trash {
+                announce_status("Cannot create files inside Recycle Bin.", true);
+                return;
+            }
             let default_name = fs_ops::default_new_text_name(&parent);
             let do_refresh_c = do_refresh.clone();
             let announce_c = announce_status.clone();
@@ -985,10 +1077,15 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
 
     let do_rename = {
         let window = window.clone();
+        let state = state.clone();
         let selected_paths = selected_paths.clone();
         let do_refresh = do_refresh.clone();
         let announce_status = announce_status.clone();
         Rc::new(move || {
+            if state.borrow().in_trash {
+                announce_status("Cannot rename items inside Recycle Bin. Restore first.", true);
+                return;
+            }
             let paths = selected_paths();
             let Some(target) = paths.first().cloned() else {
                 announce_status("Select an item to rename.", true);
@@ -2100,6 +2197,7 @@ fn show_confirm_dialog<F>(
         .halign(Align::Start)
         .wrap(true)
         .build();
+    a11y::described_by(&dlg, &lbl);
 
     let btn_row = GtkBox::builder()
         .orientation(Orientation::Horizontal)
@@ -2107,6 +2205,7 @@ fn show_confirm_dialog<F>(
         .halign(Align::End)
         .build();
     let cancel_btn = Button::with_label("Cancel");
+    a11y::described_by(&cancel_btn, &lbl);
     let ok_btn = Button::with_label(confirm_label);
     if destructive {
         ok_btn.add_css_class("destructive-action");
@@ -2168,8 +2267,10 @@ fn show_info_dialog(parent: &ApplicationWindow, title: &str, body: &str) {
         .wrap(true)
         .selectable(true)
         .build();
+    a11y::described_by(&dlg, &lbl);
 
     let close_btn = Button::with_label("Close");
+    a11y::described_by(&close_btn, &lbl);
     close_btn.set_halign(Align::End);
     let dlg_w = dlg.downgrade();
     close_btn.connect_clicked(move |_| {
