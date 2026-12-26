@@ -111,7 +111,11 @@ pub fn open(app: &Application) {
                     a11y::set_label(&row, &text);
                     list_box.append(&row);
                 }
-                let default_idx = if list.len() >= 2 { 1 } else { 0 };
+                let default_idx = if window_mgr::is_desktop_focused() || list.len() < 2 {
+                    0
+                } else {
+                    1
+                };
                 *windows_vec.borrow_mut() = list;
                 if let Some(row) = list_box.row_at_index(default_idx) {
                     list_box.select_row(Some(&row));

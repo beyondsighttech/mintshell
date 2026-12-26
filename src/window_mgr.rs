@@ -1,11 +1,36 @@
+use std::fs;
+use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
+
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, Window,
+    Atom, AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, InputFocus, Window,
 };
 use x11rb::rust_connection::RustConnection;
 
+use crate::config;
 use crate::error::{AppError, AppResult};
 use crate::log_info;
+
+fn show_desktop_state_path() -> PathBuf {
+    config::config_dir().join("show_desktop_prev_win")
+}
+
+fn save_prev_window(win_id: u32) {
+    let p = show_desktop_state_path();
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(p, format!("{win_id}\n"));
+}
+
+fn take_saved_prev_window() -> Option<u32> {
+    let p = show_desktop_state_path();
+    let raw = fs::read_to_string(&p).ok()?;
+    let _ = fs::remove_file(&p);
+    raw.trim().parse::<u32>().ok().filter(|&id| id != 0)
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -115,6 +140,18 @@ impl X11Client {
             .unwrap_or_default()
     }
 
+    fn is_desktop_or_dock(&self, win: Window) -> bool {
+        let (Ok(type_atom), Ok(desktop_atom), Ok(dock_atom)) = (
+            self.atom("_NET_WM_WINDOW_TYPE"),
+            self.atom("_NET_WM_WINDOW_TYPE_DESKTOP"),
+            self.atom("_NET_WM_WINDOW_TYPE_DOCK"),
+        ) else {
+            return false;
+        };
+        let types = self.get_u32_list(win, type_atom);
+        types.contains(&desktop_atom) || types.contains(&dock_atom)
+    }
+
     fn send_root_client_message(&self, msg_type: Atom, window: Window, data: [u32; 5]) -> AppResult<()> {
         let ev = ClientMessageEvent::new(32, window, msg_type, data);
         self.conn
@@ -137,6 +174,19 @@ pub fn get_active_window() -> Option<u32> {
     let active_atom = client.atom("_NET_ACTIVE_WINDOW").ok()?;
     let id = client.get_u32_prop(client.root, active_atom)?;
     if id == 0 { None } else { Some(id) }
+}
+
+pub fn is_desktop_focused() -> bool {
+    let Ok(client) = X11Client::connect() else {
+        return false;
+    };
+    let Ok(active_atom) = client.atom("_NET_ACTIVE_WINDOW") else {
+        return false;
+    };
+    match client.get_u32_prop(client.root, active_atom) {
+        Some(id) if id != 0 => client.is_desktop_or_dock(id),
+        _ => true,
+    }
 }
 
 pub fn list_windows() -> AppResult<Vec<WindowInfo>> {
@@ -212,9 +262,18 @@ pub fn list_windows() -> AppResult<Vec<WindowInfo>> {
 
 pub fn activate_window(window_id: u32) -> AppResult<()> {
     let client = X11Client::connect()?;
+    let showing_atom = client.atom("_NET_SHOWING_DESKTOP")?;
     let net_wm_desktop = client.atom("_NET_WM_DESKTOP")?;
     let net_current_desktop = client.atom("_NET_CURRENT_DESKTOP")?;
     let net_active_window = client.atom("_NET_ACTIVE_WINDOW")?;
+    let net_wm_state = client.atom("_NET_WM_STATE")?;
+    let state_hidden = client.atom("_NET_WM_STATE_HIDDEN")?;
+
+    // Marco 1.26 keeps focus trapped on Caja Desktop unless showing-desktop exits first.
+    if client.get_u32_prop(client.root, showing_atom).unwrap_or(0) != 0 {
+        client.send_root_client_message(showing_atom, client.root, [0, 0, 0, 0, 0])?;
+        thread::sleep(Duration::from_millis(120));
+    }
 
     let target_desktop = client.get_u32_prop(window_id, net_wm_desktop);
     let current_desktop = client.get_u32_prop(client.root, net_current_desktop);
@@ -224,10 +283,27 @@ pub fn activate_window(window_id: u32) -> AppResult<()> {
         && td != cd
     {
         client.send_root_client_message(net_current_desktop, client.root, [td, 0, 0, 0, 0])?;
+        thread::sleep(Duration::from_millis(40));
     }
 
-    // Source indication = 2 (pager/direct user request).
+    // Explicitly unminimize if still hidden.
+    if client.get_u32_list(window_id, net_wm_state).contains(&state_hidden) {
+        client.send_root_client_message(net_wm_state, window_id, [0, state_hidden, 0, 2, 0])?;
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    // Raise & activate (source indication = 2: pager/direct user request).
     client.send_root_client_message(net_active_window, window_id, [2, 0, 0, 0, 0])?;
+    thread::sleep(Duration::from_millis(80));
+
+    // Verify focus actually moved off Caja Desktop; if Marco ignored it, retry and set input focus.
+    let now_active = client.get_u32_prop(client.root, net_active_window).unwrap_or(0);
+    if now_active != window_id {
+        let _ = client.send_root_client_message(net_active_window, window_id, [2, 0, 0, 0, 0]);
+        let _ = client.conn.set_input_focus(InputFocus::PARENT, window_id, 0u32);
+        let _ = client.conn.flush();
+    }
+
     log_info!("window_mgr", "Activated window 0x{window_id:x}");
     Ok(())
 }
@@ -240,11 +316,41 @@ pub fn toggle_show_desktop() -> AppResult<bool> {
     let fullscreen_atom = client.atom("_NET_WM_STATE_FULLSCREEN")?;
 
     let current = client.get_u32_prop(client.root, showing_atom).unwrap_or(0);
-    let next = if current == 0 { 1 } else { 0 };
+    let active = client.get_u32_prop(client.root, active_atom).unwrap_or(0);
+    let windows = list_windows().unwrap_or_default();
+    let all_hidden = !windows.is_empty() && windows.iter().all(|w| w.minimized);
+    let desktop_active = active == 0 || client.is_desktop_or_dock(active);
 
-    if next == 1
-        && let Some(active) = client.get_u32_prop(client.root, active_atom)
-        && active != 0
+    // Restore if showing-desktop is active OR if all windows stayed hidden while desktop kept focus.
+    let should_restore = current != 0 || (all_hidden && desktop_active);
+
+    if should_restore {
+        let saved = take_saved_prev_window();
+        if current != 0 {
+            client.send_root_client_message(showing_atom, client.root, [0, 0, 0, 0, 0])?;
+            thread::sleep(Duration::from_millis(140));
+        }
+
+        // Marco 1.26 unminimizes windows on _NET_SHOWING_DESKTOP=0 but leaves keyboard
+        // focus stuck on Caja Desktop; explicitly restore focus to the saved/top window.
+        let refreshed = list_windows().unwrap_or_default();
+        let target = saved
+            .filter(|id| refreshed.iter().any(|w| w.id == *id))
+            .or_else(|| refreshed.first().map(|w| w.id));
+
+        if let Some(win_id) = target {
+            activate_window(win_id)?;
+            log_info!(
+                "window_mgr",
+                "Restored desktop -> _NET_SHOWING_DESKTOP=0, focused 0x{win_id:x}"
+            );
+        } else {
+            log_info!("window_mgr", "Restored desktop -> _NET_SHOWING_DESKTOP=0 (no window to focus)");
+        }
+        return Ok(false);
+    }
+
+    if active != 0
         && client.get_u32_list(active, state_atom).contains(&fullscreen_atom)
     {
         return Err(AppError::Unavailable(
@@ -253,7 +359,10 @@ pub fn toggle_show_desktop() -> AppResult<bool> {
         ));
     }
 
-    client.send_root_client_message(showing_atom, client.root, [next, 0, 0, 0, 0])?;
-    log_info!("window_mgr", "Toggled _NET_SHOWING_DESKTOP -> {next}");
-    Ok(next == 1)
+    if active != 0 && !client.is_desktop_or_dock(active) {
+        save_prev_window(active);
+    }
+    client.send_root_client_message(showing_atom, client.root, [1, 0, 0, 0, 0])?;
+    log_info!("window_mgr", "Toggled _NET_SHOWING_DESKTOP -> 1 (saved active 0x{active:x})");
+    Ok(true)
 }
