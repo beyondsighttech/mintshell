@@ -545,4 +545,11 @@ Exec=xed --new-window
         assert_eq!(res[0].name, "Firefox");
         assert!(search_apps(&apps, "nonexistent_xyz", 10).is_empty());
     }
+
+    #[test]
+    fn run_entry_reports_not_found_error() {
+        let err = run_entry("mintshell_nonexistent_cmd_987654").unwrap_err();
+        assert!(err.to_string().contains("Could not find"), "got: {err}");
+        assert!(run_entry("   ").is_err());
+    }
 }

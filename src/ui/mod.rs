@@ -9,8 +9,12 @@ use std::rc::Rc;
 use gtk4::gdk::Key;
 use gtk4::glib::Propagation;
 use gtk4::prelude::*;
-use gtk4::{AccessibleRole, ApplicationWindow, CssProvider, EventControllerKey, Label};
+use gtk4::{
+    AccessibleRole, Align, ApplicationWindow, Box as GtkBox, Button, CssProvider,
+    EventControllerKey, Label, Orientation, Window,
+};
 
+use crate::a11y;
 use crate::window_mgr;
 
 const MINTSHELL_CSS: &str = r#"
@@ -95,6 +99,85 @@ pub fn restore_focus(prev_window: Option<u32>) {
             let _ = window_mgr::activate_window(id);
         });
     }
+}
+
+/// Shows a modal accessible error dialog so screen readers (including Linda,
+/// which does not handle GTK4's `object:announcement` signal) reliably announce
+/// errors when focus moves to the dialog's OK button.
+pub fn show_error_dialog<F>(parent: &ApplicationWindow, title: &str, message: &str, on_close: F)
+where
+    F: FnOnce() + 'static,
+{
+    let dlg = Window::builder()
+        .title(title)
+        .transient_for(parent)
+        .modal(true)
+        .default_width(420)
+        .resizable(false)
+        .build();
+    dlg.set_accessible_role(AccessibleRole::Dialog);
+    a11y::set_label(&dlg, title);
+
+    let root = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(12)
+        .margin_top(16)
+        .margin_bottom(16)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+
+    let msg_label = Label::builder()
+        .label(message)
+        .halign(Align::Start)
+        .wrap(true)
+        .selectable(true)
+        .build();
+    a11y::described_by(&dlg, &msg_label);
+
+    let ok_btn = Button::with_label("OK");
+    ok_btn.set_halign(Align::End);
+    ok_btn.add_css_class("suggested-action");
+    a11y::described_by(&ok_btn, &msg_label);
+
+    root.append(&msg_label);
+    root.append(&ok_btn);
+    dlg.set_child(Some(&root));
+
+    let cb = Rc::new(RefCell::new(Some(on_close)));
+    let dismiss = {
+        let dlg_w = dlg.downgrade();
+        let cb = cb.clone();
+        move || {
+            if let Some(d) = dlg_w.upgrade() {
+                d.close();
+            }
+            if let Some(f) = cb.borrow_mut().take() {
+                f();
+            }
+        }
+    };
+
+    {
+        let dismiss = dismiss.clone();
+        ok_btn.connect_clicked(move |_| dismiss());
+    }
+
+    let key_ctrl = EventControllerKey::new();
+    {
+        let dismiss = dismiss.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            if matches!(key, Key::Escape | Key::Return | Key::KP_Enter) {
+                dismiss();
+                return Propagation::Stop;
+            }
+            Propagation::Proceed
+        });
+    }
+    dlg.add_controller(key_ctrl);
+
+    dlg.present();
+    ok_btn.grab_focus();
 }
 
 /// Runs blocking work on a worker thread and invokes `on_done` on the GTK main loop.

@@ -182,7 +182,18 @@ pub fn open(app: &Application) {
                     error_label.set_text(&msg);
                     error_label.set_visible(true);
                     a11y::announce_assertive(&error_label, &msg);
-                    entry.grab_focus();
+                    if let Some(w) = window_weak.upgrade() {
+                        let entry_c = entry.clone();
+                        let dialog_msg = format!(
+                            "{msg}\n\nCheck the spelling and try again, or choose Search Apps."
+                        );
+                        ui::show_error_dialog(&w, "Run Error", &dialog_msg, move || {
+                            entry_c.grab_focus();
+                            entry_c.select_region(0, -1);
+                        });
+                    } else {
+                        entry.grab_focus();
+                    }
                 }
             }
         }
