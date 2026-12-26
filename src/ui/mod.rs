@@ -6,12 +6,12 @@ pub mod window_switcher;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gtk4::gdk::Key;
+use gtk4::gdk::{Key, ModifierType};
 use gtk4::glib::Propagation;
 use gtk4::prelude::*;
 use gtk4::{
     AccessibleRole, Align, ApplicationWindow, Box as GtkBox, Button, CssProvider,
-    EventControllerKey, Label, Orientation, Window,
+    EventControllerKey, Label, ListBox, ListBoxRow, Orientation, PropagationPhase, Widget, Window,
 };
 
 use crate::a11y;
@@ -178,6 +178,67 @@ where
 
     dlg.present();
     ok_btn.grab_focus();
+}
+
+/// Makes a `ListBox` act as a single Tab stop (Windows / WAI-ARIA listbox pattern):
+/// Up/Down arrows navigate items inside the list, while Tab / Shift+Tab exit
+/// straight to the next or previous control outside the list.
+pub fn attach_listbox_single_tab_stop<P, N>(list_box: &ListBox, focus_prev: P, focus_next: N)
+where
+    P: Fn() + 'static,
+    N: Fn() + 'static,
+{
+    let ctrl = EventControllerKey::new();
+    ctrl.set_propagation_phase(PropagationPhase::Capture);
+    let lb_weak = list_box.downgrade();
+    ctrl.connect_key_pressed(move |_, key, _, mods| {
+        if mods.contains(ModifierType::CONTROL_MASK) || mods.contains(ModifierType::ALT_MASK) {
+            return Propagation::Proceed;
+        }
+        let is_tab = key == Key::Tab || key == Key::ISO_Left_Tab;
+        if !is_tab {
+            return Propagation::Proceed;
+        }
+        // Only intercept when focus is on a row (or the list itself), never inside an open popover.
+        if let Some(lb) = lb_weak.upgrade()
+            && let Some(fc) = lb.focus_child()
+            && !fc.is::<ListBoxRow>()
+        {
+            return Propagation::Proceed;
+        }
+        let go_prev = key == Key::ISO_Left_Tab || mods.contains(ModifierType::SHIFT_MASK);
+        if go_prev {
+            focus_prev();
+        } else {
+            focus_next();
+        }
+        Propagation::Stop
+    });
+    list_box.add_controller(ctrl);
+}
+
+/// Focuses the selected row (or row 0) inside a `ListBox`.
+pub fn focus_list_active_row(list_box: &ListBox) -> bool {
+    if let Some(row) = list_box.selected_row() {
+        return row.grab_focus();
+    }
+    if let Some(first) = list_box.row_at_index(0) {
+        if first.is_selectable() {
+            list_box.select_row(Some(&first));
+        }
+        return first.grab_focus();
+    }
+    list_box.grab_focus()
+}
+
+/// Focuses the first sensitive widget from `candidates`.
+pub fn focus_first_sensitive(candidates: &[Widget]) -> bool {
+    for w in candidates {
+        if w.is_sensitive() && w.is_visible() && w.grab_focus() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Runs blocking work on a worker thread and invokes `on_done` on the GTK main loop.

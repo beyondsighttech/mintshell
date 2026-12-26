@@ -167,7 +167,7 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
     a11y::set_label(&file_list, "Files and folders");
     a11y::set_description(
         &file_list,
-        "Arrow keys select, Enter opens, Shift+F10 or Menu opens context menu, Delete sends to Recycle Bin, F2 renames.",
+        "Single Tab stop. Use Up and Down arrows to move between files, Enter to open, Shift+F10 or Menu for context menu, Delete for Recycle Bin, F2 to rename.",
     );
 
     let file_scroll = ScrolledWindow::builder()
@@ -1212,6 +1212,47 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
             show_ctx(Some(Rectangle::new(x as i32, y as i32, 1, 1)));
         });
         file_list.add_controller(gesture);
+    }
+
+    // Keep both lists as single Tab stops: Up/Down navigate items, Tab leaves the list.
+    {
+        let se = search_entry.clone();
+        let fl = file_list.clone();
+        ui::attach_listbox_single_tab_stop(
+            &sidebar_list,
+            move || {
+                se.grab_focus();
+            },
+            move || {
+                ui::focus_list_active_row(&fl);
+            },
+        );
+    }
+    {
+        let sl = sidebar_list.clone();
+        let mb = menubar.clone();
+        let bb = back_btn.clone();
+        let fb = forward_btn.clone();
+        let ub = up_btn.clone();
+        let rb = refresh_btn.clone();
+        let ae = addr_entry.clone();
+        ui::attach_listbox_single_tab_stop(
+            &file_list,
+            move || {
+                ui::focus_list_active_row(&sl);
+            },
+            move || {
+                let candidates: Vec<gtk4::Widget> = vec![
+                    mb.clone().upcast(),
+                    bb.clone().upcast(),
+                    fb.clone().upcast(),
+                    ub.clone().upcast(),
+                    rb.clone().upcast(),
+                    ae.clone().upcast(),
+                ];
+                ui::focus_first_sensitive(&candidates);
+            },
+        );
     }
 
     // File list specific keys (Enter, Backspace, Delete, Shift+Delete, F2, Shift+F10, Menu).

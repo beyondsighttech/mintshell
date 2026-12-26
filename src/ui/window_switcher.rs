@@ -220,6 +220,23 @@ pub fn open(app: &Application) {
         });
     }
 
+    ui::attach_listbox_single_tab_stop(
+        &list_box,
+        {
+            let sb = switch_btn.clone();
+            let cb = cancel_btn.clone();
+            move || {
+                ui::focus_first_sensitive(&[sb.clone().upcast(), cb.clone().upcast()]);
+            }
+        },
+        {
+            let cb = cancel_btn.clone();
+            move || {
+                cb.grab_focus();
+            }
+        },
+    );
+
     ui::attach_escape_to_close(&window, prev_window);
     window.present();
     if let Some(row) = list_box.selected_row() {

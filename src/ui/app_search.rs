@@ -328,6 +328,22 @@ pub fn open(app: &Application) {
         });
     }
 
+    ui::attach_listbox_single_tab_stop(
+        &list_box,
+        {
+            let se = search_entry.clone();
+            move || {
+                se.grab_focus();
+            }
+        },
+        {
+            let cb = cancel_btn.clone();
+            move || {
+                cb.grab_focus();
+            }
+        },
+    );
+
     ui::attach_escape_to_close(&window, prev_window);
     window.present();
     search_entry.grab_focus();

@@ -843,6 +843,52 @@ pub fn open(app: &Application) {
         });
     }
 
+    ui::attach_listbox_single_tab_stop(
+        &wifi_list,
+        {
+            let d = disconnect_btn.clone();
+            let s = scan_btn.clone();
+            let t = wifi_toggle_btn.clone();
+            let r = refresh_btn.clone();
+            move || {
+                ui::focus_first_sensitive(&[
+                    d.clone().upcast(),
+                    s.clone().upcast(),
+                    t.clone().upcast(),
+                    r.clone().upcast(),
+                ]);
+            }
+        },
+        {
+            let v = vol_scale.clone();
+            let m = mute_btn.clone();
+            let ss = sound_settings_btn.clone();
+            move || {
+                ui::focus_first_sensitive(&[
+                    v.clone().upcast(),
+                    m.clone().upcast(),
+                    ss.clone().upcast(),
+                ]);
+            }
+        },
+    );
+    ui::attach_listbox_single_tab_stop(
+        &tray_list,
+        {
+            let bm = bt_mgr_btn.clone();
+            let bt = bt_toggle_btn.clone();
+            move || {
+                ui::focus_first_sensitive(&[bm.clone().upcast(), bt.clone().upcast()]);
+            }
+        },
+        {
+            let ns = net_settings_btn.clone();
+            move || {
+                ns.grab_focus();
+            }
+        },
+    );
+
     ui::attach_escape_to_close(&window, prev_window);
     window.present();
     refresh_btn.grab_focus();
