@@ -1,0 +1,23 @@
+[package]
+name = "mintshell"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight, keyboard-first, accessible Windows-style desktop companion for Linux Mint MATE"
+license = "MIT"
+
+[[bin]]
+name = "mintshell"
+path = "src/main.rs"
+
+[dependencies]
+gtk4 = { version = "0.11", features = ["v4_14"] }
+zbus = "5"
+x11rb = "0.14"
+async-channel = "2.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
