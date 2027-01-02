@@ -507,44 +507,81 @@ pub fn delete_permanently(paths: &[PathBuf]) -> AppResult<usize> {
     Ok(count)
 }
 
+#[cfg(test)]
 pub fn paste_items(sources: &[PathBuf], dest_dir: &Path, is_cut: bool) -> AppResult<Vec<PathBuf>> {
+    let (pasted, _moved, err) = paste_items_tracking(sources, dest_dir, is_cut);
+    match err {
+        Some(e) => Err(e),
+        None => Ok(pasted),
+    }
+}
+
+/// Pastes items and reports `(pasted_targets, moved_sources, optional_error)` so
+/// callers can prune already-moved Cut entries on partial failures.
+pub fn paste_items_tracking(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    is_cut: bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>, Option<AppError>) {
     let mut pasted = Vec::new();
+    let mut moved_sources = Vec::new();
     for src in sources {
-        if !src.exists() {
-            return Err(AppError::Io(format!(
-                "Source no longer exists: {}",
-                src.display()
-            )));
+        if fs::symlink_metadata(src).is_err() {
+            return (
+                pasted,
+                moved_sources,
+                Some(AppError::Io(format!(
+                    "Source no longer exists: {}",
+                    src.display()
+                ))),
+            );
         }
         let target = if is_cut {
-            let name = src
-                .file_name()
-                .ok_or_else(|| AppError::Io("Invalid source filename.".to_string()))?;
+            let Some(name) = src.file_name() else {
+                return (
+                    pasted,
+                    moved_sources,
+                    Some(AppError::Io("Invalid source filename.".to_string())),
+                );
+            };
             let direct = dest_dir.join(name);
             if direct == *src {
+                moved_sources.push(src.clone());
                 continue;
             }
-            if direct.exists() {
-                return Err(AppError::Io(format!(
-                    "'{}' already exists in the destination folder.",
-                    name.to_string_lossy()
-                )));
+            if fs::symlink_metadata(&direct).is_ok() {
+                return (
+                    pasted,
+                    moved_sources,
+                    Some(AppError::Io(format!(
+                        "'{}' already exists in the destination folder.",
+                        name.to_string_lossy()
+                    ))),
+                );
             }
             direct
         } else {
             unique_copy_path(dest_dir, src)
         };
 
-        ensure_not_into_self(src, &target)?;
+        if let Err(e) = ensure_not_into_self(src, &target) {
+            return (pasted, moved_sources, Some(e));
+        }
 
-        if is_cut {
-            move_single(src, &target)?;
+        let op = if is_cut {
+            move_single(src, &target)
         } else {
-            copy_recursive(src, &target)?;
+            copy_recursive(src, &target)
+        };
+        if let Err(e) = op {
+            return (pasted, moved_sources, Some(e));
+        }
+        if is_cut {
+            moved_sources.push(src.clone());
         }
         pasted.push(target);
     }
-    Ok(pasted)
+    (pasted, moved_sources, None)
 }
 
 fn ensure_not_into_self(src: &Path, target: &Path) -> AppResult<()> {

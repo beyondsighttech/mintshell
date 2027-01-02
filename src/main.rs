@@ -12,6 +12,7 @@ mod shortcuts;
 mod system_status;
 mod tray;
 mod ui;
+mod updater;
 mod window_mgr;
 
 use std::env;
@@ -73,6 +74,9 @@ fn main() -> ExitCode {
             }
             "config" => {
                 return handle_config_cli(args.get(2).map(String::as_str));
+            }
+            "update" => {
+                return handle_update_cli(&args[2..]);
             }
             _ => {}
         }
@@ -214,6 +218,75 @@ fn handle_config_cli(sub: Option<&str>) -> ExitCode {
     }
 }
 
+fn handle_update_cli(args: &[String]) -> ExitCode {
+    let check_only = args.iter().any(|a| a == "--check" || a == "check");
+    let rollback = args.iter().any(|a| a == "--rollback" || a == "rollback");
+    let yes = args.iter().any(|a| a == "--yes" || a == "-y");
+
+    if rollback {
+        return match updater::rollback_update() {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("MintShell: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    updater::mark_checked_now();
+    let info = match updater::check_for_updates() {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("MintShell: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if !info.update_available {
+        println!("MintShell {} is up to date (latest: {}).", info.current_version, info.latest_tag);
+        return ExitCode::SUCCESS;
+    }
+
+    println!(
+        "Update available: {} -> {} ({})",
+        info.current_version, info.latest_tag, info.release_url
+    );
+    if !info.notes.is_empty() {
+        println!("\n{}\n", info.notes);
+    }
+    if check_only {
+        return ExitCode::SUCCESS;
+    }
+    if !yes {
+        use std::io::{self, Write};
+        print!("Download and install {} now? [y/N]: ", info.latest_tag);
+        let _ = io::stdout().flush();
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).is_err() {
+            return ExitCode::FAILURE;
+        }
+        let trimmed = answer.trim().to_ascii_lowercase();
+        if trimmed != "y" && trimmed != "yes" {
+            println!("Update cancelled.");
+            return ExitCode::SUCCESS;
+        }
+    }
+
+    match updater::install_update(&info) {
+        Ok(msg) => {
+            println!("{msg}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("MintShell: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn print_help() {
     println!(
         "MintShell {} — Accessible Windows-style companion for Linux Mint MATE
@@ -236,6 +309,9 @@ COMMANDS:
   shortcuts restore  Restore original shortcuts / remove MintShell slots
   config path        Show configuration file path
   config reset       Reset MintShell configuration and history to defaults
+  update --check     Check GitHub Releases for a newer version
+  update [--yes]     Download, verify/build, and install latest release
+  update --rollback  Restore previous binary backup (~/.local/bin/mintshell.bak)
   --version          Show version
   --help             Show this help message
 ",

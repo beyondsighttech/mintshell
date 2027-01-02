@@ -21,6 +21,9 @@ pub struct BatteryStatus {
 impl BatteryStatus {
     pub fn summary_text(&self) -> String {
         if !self.present {
+            if self.state_text == "Unavailable" {
+                return "Battery status unavailable".to_string();
+            }
             return "AC Power (no battery reported)".to_string();
         }
         let pct = self.percentage.round() as u32;
@@ -159,12 +162,27 @@ pub fn read_brightness() -> BrightnessStatus {
     };
 
     let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-    dirs.sort();
+    // Prefer `raw` (intel_backlight/amdgpu_bl0) over `firmware`/`platform` (acpi_video0).
+    dirs.sort_by_key(|dir| {
+        let kind = fs::read_to_string(dir.join("type")).unwrap_or_default();
+        let rank = match kind.trim() {
+            "raw" => 0u8,
+            "firmware" => 1u8,
+            "platform" => 2u8,
+            _ => 3u8,
+        };
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        (rank, name)
+    });
     for dir in dirs {
         let Some(name) = dir.file_name().map(|n| n.to_string_lossy().to_string()) else {
             continue;
         };
-        let cur = fs::read_to_string(dir.join("brightness"))
+        let cur = fs::read_to_string(dir.join("actual_brightness"))
+            .or_else(|_| fs::read_to_string(dir.join("brightness")))
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok());
         let max = fs::read_to_string(dir.join("max_brightness"))
@@ -282,68 +300,88 @@ fn read_battery(conn: &Connection) -> BatteryStatus {
 }
 
 fn read_power_profile(conn: &Connection) -> PowerProfileStatus {
-    let Ok(proxy) = Proxy::new(
-        conn,
-        "org.freedesktop.UPower.PowerProfiles",
-        "/org/freedesktop/UPower/PowerProfiles",
-        "org.freedesktop.UPower.PowerProfiles",
-    ) else {
-        return PowerProfileStatus {
-            available: false,
-            active_profile: String::new(),
-            profiles: Vec::new(),
-        };
-    };
+    const PPD_ENDPOINTS: &[(&str, &str)] = &[
+        (
+            "org.freedesktop.UPower.PowerProfiles",
+            "/org/freedesktop/UPower/PowerProfiles",
+        ),
+        (
+            "net.hadess.PowerProfiles",
+            "/net/hadess/PowerProfiles",
+        ),
+    ];
 
-    let Ok(active_profile) = proxy.get_property::<String>("ActiveProfile") else {
-        return PowerProfileStatus {
-            available: false,
-            active_profile: String::new(),
-            profiles: Vec::new(),
+    for &(iface, path) in PPD_ENDPOINTS {
+        let Ok(proxy) = Proxy::new(conn, iface, path, iface) else {
+            continue;
         };
-    };
+        let Ok(active_profile) = proxy.get_property::<String>("ActiveProfile") else {
+            continue;
+        };
 
-    let profiles = proxy
-        .get_property::<Vec<HashMap<String, OwnedValue>>>("Profiles")
-        .ok()
-        .map(|list| {
-            list.into_iter()
-                .filter_map(|m| {
-                    m.get("Profile")
-                        .and_then(|v| String::try_from(v.clone()).ok())
-                })
-                .collect::<Vec<_>>()
-        })
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| {
-            vec![
-                "power-saver".to_string(),
-                "balanced".to_string(),
-                "performance".to_string(),
-            ]
-        });
+        let profiles = proxy
+            .get_property::<Vec<HashMap<String, OwnedValue>>>("Profiles")
+            .ok()
+            .map(|list| {
+                list.into_iter()
+                    .filter_map(|m| {
+                        m.get("Profile")
+                            .and_then(|v| String::try_from(v.clone()).ok())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                vec![
+                    "power-saver".to_string(),
+                    "balanced".to_string(),
+                    "performance".to_string(),
+                ]
+            });
+
+        return PowerProfileStatus {
+            available: true,
+            active_profile,
+            profiles,
+        };
+    }
 
     PowerProfileStatus {
-        available: true,
-        active_profile,
-        profiles,
+        available: false,
+        active_profile: String::new(),
+        profiles: Vec::new(),
     }
 }
 
 pub fn set_power_profile(profile: &str) -> AppResult<String> {
     let conn = system_conn()?;
-    let proxy = Proxy::new(
-        &conn,
-        "org.freedesktop.UPower.PowerProfiles",
-        "/org/freedesktop/UPower/PowerProfiles",
-        "org.freedesktop.UPower.PowerProfiles",
-    )
-    .map_err(|e| AppError::Unavailable(format!("Power profiles unavailable: {e}")))?;
-    proxy
-        .set_property("ActiveProfile", profile)
-        .map_err(|e| AppError::DBus(format!("Could not set power profile: {e}")))?;
-    log_info!("system_status", "Set power profile to {profile}");
-    Ok(format!("Power profile set to {profile}"))
+    const PPD_ENDPOINTS: &[(&str, &str)] = &[
+        (
+            "org.freedesktop.UPower.PowerProfiles",
+            "/org/freedesktop/UPower/PowerProfiles",
+        ),
+        (
+            "net.hadess.PowerProfiles",
+            "/net/hadess/PowerProfiles",
+        ),
+    ];
+    let mut last_err = None;
+    for &(iface, path) in PPD_ENDPOINTS {
+        let Ok(proxy) = Proxy::new(&conn, iface, path, iface) else {
+            continue;
+        };
+        match proxy.set_property("ActiveProfile", profile) {
+            Ok(()) => {
+                log_info!("system_status", "Set power profile to {profile}");
+                return Ok(format!("Power profile set to {profile}"));
+            }
+            Err(e) => last_err = Some(e.to_string()),
+        }
+    }
+    Err(AppError::Unavailable(format!(
+        "Power profiles unavailable: {}",
+        last_err.unwrap_or_else(|| "service not running".to_string())
+    )))
 }
 
 fn read_bluetooth(conn: &Connection) -> BluetoothStatus {
@@ -370,53 +408,73 @@ fn read_bluetooth(conn: &Connection) -> BluetoothStatus {
         };
     };
 
-    let mut adapter_path = None;
-    let mut alias = String::new();
-    let mut powered = false;
-    let mut devices = Vec::new();
-
-    for (path, ifaces) in objects {
-        if adapter_path.is_none()
-            && let Some(props) = ifaces.get("org.bluez.Adapter1")
-        {
-            powered = props
+    let mut adapters: Vec<(bool, String, String)> = Vec::new();
+    for (path, ifaces) in &objects {
+        if let Some(props) = ifaces.get("org.bluez.Adapter1") {
+            let pwr = props
                 .get("Powered")
                 .and_then(|v| bool::try_from(v.clone()).ok())
                 .unwrap_or(false);
-            alias = props
+            let a = props
                 .get("Alias")
                 .and_then(|v| String::try_from(v.clone()).ok())
+                .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "Adapter".to_string());
-            adapter_path = Some(path.to_string());
+            adapters.push((pwr, path.to_string(), a));
         }
-        if let Some(dprops) = ifaces.get("org.bluez.Device1") {
-            let paired = dprops
-                .get("Paired")
-                .and_then(|v| bool::try_from(v.clone()).ok())
-                .unwrap_or(false);
-            if !paired {
-                continue;
+    }
+    adapters.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let (powered, adapter_path, alias) = match adapters.into_iter().next() {
+        Some((p, path, a)) => (p, Some(path), a),
+        None => (false, None, String::new()),
+    };
+
+    let mut devices = Vec::new();
+    if let Some(ref chosen_adapter) = adapter_path {
+        for (path, ifaces) in objects {
+            if let Some(dprops) = ifaces.get("org.bluez.Device1") {
+                let paired = dprops
+                    .get("Paired")
+                    .and_then(|v| bool::try_from(v.clone()).ok())
+                    .unwrap_or(false);
+                if !paired {
+                    continue;
+                }
+                let dev_adapter = dprops
+                    .get("Adapter")
+                    .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok())
+                    .map(|p| p.to_string());
+                if let Some(ref da) = dev_adapter
+                    && da != chosen_adapter
+                {
+                    continue;
+                }
+                let address = dprops
+                    .get("Address")
+                    .and_then(|v| String::try_from(v.clone()).ok())
+                    .unwrap_or_default();
+                let name = dprops
+                    .get("Alias")
+                    .and_then(|v| String::try_from(v.clone()).ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        dprops
+                            .get("Name")
+                            .and_then(|v| String::try_from(v.clone()).ok())
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| address.clone());
+                let connected = dprops
+                    .get("Connected")
+                    .and_then(|v| bool::try_from(v.clone()).ok())
+                    .unwrap_or(false);
+                devices.push(BluetoothDevice {
+                    path: path.to_string(),
+                    name,
+                    address,
+                    connected,
+                });
             }
-            let address = dprops
-                .get("Address")
-                .and_then(|v| String::try_from(v.clone()).ok())
-                .unwrap_or_default();
-            let name = dprops
-                .get("Alias")
-                .or_else(|| dprops.get("Name"))
-                .and_then(|v| String::try_from(v.clone()).ok())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| address.clone());
-            let connected = dprops
-                .get("Connected")
-                .and_then(|v| bool::try_from(v.clone()).ok())
-                .unwrap_or(false);
-            devices.push(BluetoothDevice {
-                path: path.to_string(),
-                name,
-                address,
-                connected,
-            });
         }
     }
 
@@ -472,32 +530,57 @@ pub fn set_bluetooth_device_connected(
         "system_status",
         "Bluetooth device '{device_name}' {method} succeeded"
     );
+    let conn_fast = system_conn().ok();
     let msg = if connect {
         format!("Connected to {device_name}.")
     } else {
         format!("Disconnected {device_name}.")
     };
-    Ok((read_bluetooth(&conn), msg))
+    let status = conn_fast
+        .as_ref()
+        .map(read_bluetooth)
+        .unwrap_or_else(|| read_bluetooth(&conn));
+    Ok((status, msg))
 }
 
 pub fn lock_screen() -> AppResult<()> {
-    if let Ok(conn) = zbus::blocking::connection::Builder::session()
-        .and_then(|b| Ok(b.method_timeout(Duration::from_secs(2))))
-        .and_then(|b| b.build())
-        && let Ok(proxy) = Proxy::new(
-            &conn,
-            "org.mate.ScreenSaver",
-            "/org/mate/ScreenSaver",
-            "org.mate.ScreenSaver",
-        )
-        && proxy.call::<_, _, ()>("Lock", &()).is_ok()
-    {
-        log_info!("system_status", "Locked screen via org.mate.ScreenSaver");
-        return Ok(());
+    lock_screen_with_cmd("mate-screensaver-command -l")
+}
+
+pub fn lock_screen_with_cmd(lock_cmd: &str) -> AppResult<()> {
+    let trimmed = lock_cmd.trim();
+    if trimmed.is_empty() || trimmed == "mate-screensaver-command -l" {
+        if let Ok(conn) = zbus::blocking::connection::Builder::session()
+            .and_then(|b| Ok(b.method_timeout(Duration::from_secs(2))))
+            .and_then(|b| b.build())
+            && let Ok(proxy) = Proxy::new(
+                &conn,
+                "org.mate.ScreenSaver",
+                "/org/mate/ScreenSaver",
+                "org.mate.ScreenSaver",
+            )
+        {
+            match proxy.call::<_, _, ()>("Lock", &()) {
+                Ok(()) => {
+                    log_info!("system_status", "Locked screen via org.mate.ScreenSaver");
+                    return Ok(());
+                }
+                Err(e) => {
+                    crate::log_warn!("system_status", "org.mate.ScreenSaver Lock failed: {e}");
+                }
+            }
+        }
     }
 
-    let status = Command::new("mate-screensaver-command")
-        .arg("-l")
+    let parts = crate::launcher::tokenize_command(trimmed)?;
+    let Some((program, args)) = parts.split_first() else {
+        return Err(AppError::Launch("Configured lock command is empty.".to_string()));
+    };
+    let status = Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .map_err(|e| AppError::Launch(format!("Failed to lock screen: {e}")))?;
     if !status.success() {
@@ -511,6 +594,9 @@ pub fn lock_screen() -> AppResult<()> {
 pub fn format_duration_secs(secs: i64) -> Option<String> {
     if secs <= 0 {
         return None;
+    }
+    if secs < 60 {
+        return Some("< 1m".to_string());
     }
     let hours = secs / 3600;
     let mins = (secs % 3600) / 60;
@@ -528,8 +614,16 @@ mod tests {
     #[test]
     fn formats_battery_duration_cleanly() {
         assert_eq!(format_duration_secs(0), None);
+        assert_eq!(format_duration_secs(30).as_deref(), Some("< 1m"));
         assert_eq!(format_duration_secs(1800).as_deref(), Some("30m"));
         assert_eq!(format_duration_secs(5400).as_deref(), Some("1h 30m"));
+        let unavail = BatteryStatus {
+            present: false,
+            percentage: 0.0,
+            state_text: "Unavailable".to_string(),
+            time_text: None,
+        };
+        assert_eq!(unavail.summary_text(), "Battery status unavailable");
     }
 
     #[test]

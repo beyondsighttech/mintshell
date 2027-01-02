@@ -40,8 +40,9 @@ pub fn open(app: &Application) {
         .default_height(460)
         .build();
     a11y::set_label(&window, "Application Search");
-    a11y::set_description(
+    a11y::set_hint_description(
         &window,
+        cfg.show_hints,
         "Search installed applications. Use Up and Down arrows to browse results, Enter to launch, Escape to close.",
     );
 
@@ -61,7 +62,11 @@ pub fn open(app: &Application) {
 
     let search_entry = SearchEntry::builder()
         .hexpand(true)
-        .placeholder_text("Type application name or description...")
+        .placeholder_text(if cfg.show_hints {
+            "Type application name or description..."
+        } else {
+            "Search..."
+        })
         .build();
     a11y::set_label(&search_entry, "Search applications");
     a11y::labelled_by(&search_entry, &heading);
@@ -94,11 +99,11 @@ pub fn open(app: &Application) {
         .build();
 
     let cancel_btn = Button::with_label("Close");
-    a11y::set_description(&cancel_btn, "Close Application Search");
+    a11y::set_hint_description(&cancel_btn, cfg.show_hints, "Close Application Search");
 
     let launch_btn = Button::with_label("Launch");
     launch_btn.add_css_class("suggested-action");
-    a11y::set_description(&launch_btn, "Launch the selected application");
+    a11y::set_hint_description(&launch_btn, cfg.show_hints, "Launch the selected application");
 
     bottom_row.append(&cancel_btn);
     bottom_row.append(&launch_btn);

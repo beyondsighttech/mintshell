@@ -28,6 +28,8 @@ pub fn open(app: &Application) {
         return;
     }
 
+    let cfg = config::AppConfig::load();
+
     let window = ApplicationWindow::builder()
         .application(app)
         .name("mintshell-run-window")
@@ -36,8 +38,9 @@ pub fn open(app: &Application) {
         .resizable(false)
         .build();
     a11y::set_label(&window, "Run dialog");
-    a11y::set_description(
+    a11y::set_hint_description(
         &window,
+        cfg.show_hints,
         "Type a program name, command, folder path, or web address and press Enter to launch.",
     );
 
@@ -58,7 +61,11 @@ pub fn open(app: &Application) {
 
     let entry = Entry::builder()
         .hexpand(true)
-        .placeholder_text("Examples: firefox, caja, xterm, https://...")
+        .placeholder_text(if cfg.show_hints {
+            "Examples: firefox, caja, xterm, https://..."
+        } else {
+            ""
+        })
         .activates_default(false)
         .build();
     a11y::set_label(&entry, "Command or application");
@@ -71,6 +78,7 @@ pub fn open(app: &Application) {
         .label("Up and Down browse history. Enter runs. Escape cancels.")
         .halign(Align::Start)
         .wrap(true)
+        .visible(cfg.show_hints)
         .build();
     hint.add_css_class("mintshell-status");
 
@@ -81,14 +89,22 @@ pub fn open(app: &Application) {
         .build();
 
     let search_btn = Button::with_label("Search Apps...");
-    a11y::set_description(&search_btn, "Open MintShell Application Search");
+    a11y::set_hint_description(&search_btn, cfg.show_hints, "Open MintShell Application Search");
 
     let cancel_btn = Button::with_label("Cancel");
-    a11y::set_description(&cancel_btn, "Close Run dialog without launching anything");
+    a11y::set_hint_description(
+        &cancel_btn,
+        cfg.show_hints,
+        "Close Run dialog without launching anything",
+    );
 
     let run_btn = Button::with_label("Run");
     run_btn.add_css_class("suggested-action");
-    a11y::set_description(&run_btn, "Launch the entered command or application");
+    a11y::set_hint_description(
+        &run_btn,
+        cfg.show_hints,
+        "Launch the entered command or application",
+    );
 
     btn_row.append(&search_btn);
     btn_row.append(&cancel_btn);
@@ -184,9 +200,13 @@ pub fn open(app: &Application) {
                     a11y::announce_assertive(&error_label, &msg);
                     if let Some(w) = window_weak.upgrade() {
                         let entry_c = entry.clone();
-                        let dialog_msg = format!(
-                            "{msg}\n\nCheck the spelling and try again, or choose Search Apps."
-                        );
+                        let dialog_msg = if cfg.show_hints {
+                            format!(
+                                "{msg}\n\nCheck the spelling and try again, or choose Search Apps."
+                            )
+                        } else {
+                            msg.clone()
+                        };
                         ui::show_error_dialog(&w, "Run Error", &dialog_msg, move || {
                             entry_c.grab_focus();
                             entry_c.select_region(0, -1);
@@ -232,5 +252,10 @@ pub fn open(app: &Application) {
     ui::attach_escape_to_close(&window, prev_window);
     window.present();
     entry.grab_focus();
-    a11y::announce_polite(&entry, "Run dialog. Type a command or application name.");
+    let open_msg = if cfg.show_hints {
+        "Run dialog. Type a command or application name."
+    } else {
+        "Run"
+    };
+    a11y::announce_polite(&entry, open_msg);
 }

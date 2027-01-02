@@ -13,7 +13,7 @@ It sits cleanly **on top of MATE**. It does **not** replace MATE, Marco, Caja, M
 | Shortcut | Action | Highlights |
 |---|---|---|
 | `Super + R` | **Run Dialog** | Instant focus, Up/Down command history, direct argv launch (no shell injection), opens URLs/folders via `xdg-open`, exact app-name fallback, inline error alerts |
-| `Super + B` | **Quick Settings & Notification Area** | Windows `Win+B`-style hub: Clock/Date, Wi-Fi (status, toggle, async scan, connect/disconnect with masked password prompt via NetworkManager D-Bus), Speaker volume slider & Mute + **Mic Mute** (PipeWire/PulseAudio), **Display Brightness slider** (systemd-logind, no root), Battery & Power Modes (UPower), Bluetooth toggle + **Paired Devices list** (BlueZ), live System Tray items (KDE StatusNotifier + XApp StatusIcon, deduplicated), and modal error dialogs for Linda |
+| `Super + B` | **Quick Settings & Notification Area** | Windows `Win+B`-style hub: Clock/Date, Wi-Fi (status, toggle, async scan, raw-byte SSID matching, connect/disconnect/**Forget**, wrong-password retry & automatic broken-profile cleanup, WPA2/WPA3-SAE/OWE via NetworkManager D-Bus), Speaker volume slider (up to 150%) & Mute + **Mic Mute** (PipeWire/PulseAudio, `LC_ALL=C`), **Display Brightness slider** (`raw` backlight preferred, systemd-logind, no root), Battery & Power Modes (UPower + legacy `net.hadess` fallback), Bluetooth toggle + **Paired Devices list** (BlueZ), live System Tray items with **accessible `com.canonical.dbusmenu` menus**, **Updates** button (GitHub Releases checker + rollback), and modal error dialogs for Linda |
 | `Super + S` | **Application Search** | Fast `.desktop` scanner (filters out screensaver clutter and non-MATE entries), Up/Down arrow navigation straight from the search box, debounced polite announcements |
 | `Super + Tab` | **Accessible Window Switcher** | Lists open X11 windows via EWMH (`x11rb`), Up/Down/Left/Right navigation, activates across workspaces, restores focus on Escape; preserves `Alt + Tab` |
 | `Ctrl + Shift + Esc` | **Task Manager** | Pure-Rust `/proc` process viewer sorted by memory, filter by name/PID, toggle system processes, `End Task` (`SIGTERM`) & `Force End` (`SIGKILL`) with confirmation |
@@ -29,7 +29,8 @@ It sits cleanly **on top of MATE**. It does **not** replace MATE, Marco, Caja, M
 A classic Windows Explorer-style, keyboard-accessible file manager companion (optional default folder handler — **Caja stays installed**):
 
 - Classic **`_File | _Edit | _View | _Help`** menu bar (`F10` / `Alt+F`), toolbar (`Back`, `Forward`, `Up`, `Refresh`), Address Bar (`Alt+D` / `Ctrl+L`), folder filter (`Ctrl+F`), **Recursive Search** (`Ctrl+Shift+F`), and **Quick Access & Drives** sidebar (**Recycle Bin**, mounted drives under `/run/media/$USER` & `/media/$USER` with **free/total disk space**)
-- **Single-Tab-stop** keyboard navigation across all MintShell lists (`Tab`/`Shift+Tab` exit lists; `Up`/`Down` navigate items; **first-letter type-ahead jump** inside `MintShell Files`)
+- **Single-Tab-stop** keyboard navigation across all MintShell lists (`Tab`/`Shift+Tab` exit lists; `Up`/`Down` navigate items; **`Ctrl+Space`** toggles selection; **`Ctrl+Up`/`Ctrl+Down`** moves focus without clearing multi-selection; **repeated first-letter cycling** e.g. `G`, `G`, `G` inside `MintShell Files`)
+- **Speech & Hints Preferences (`Ctrl+,`)**: choose **`Minimal`**, **`Normal`** (default), or **`Verbose`** announcements, toggle extra instructional keyboard hints (`show_hints`, off by default), and toggle daily update checks (`auto_check_updates`)
 - Classic **Windows Context Menu** (`Shift+F10`, `Menu` key, or right-click) with **Open With...** and **Modal Error Dialogs** for Linda
 - **Archive support** (no shell strings — uses installed `zip`, `7z`, `tar`):
   - **View Archive Contents** (preview without extracting)
@@ -42,7 +43,7 @@ A classic Windows Explorer-style, keyboard-accessible file manager companion (op
 - Safe file operations:
   - `Delete` moves to **Recycle Bin / Trash** (`gio trash`)
   - `Shift+Delete` deletes permanently after confirmation (default focus on `Cancel`)
-  - `Ctrl+X` / `Ctrl+C` / `Ctrl+V` Cut, Copy, Paste (handles cross-drive NTFS/ext4 moves)
+  - `Ctrl+X` / `Ctrl+C` / `Ctrl+V` Cut, Copy, Paste (persistent cross-window clipboard + Caja interop via `x-special/mate-copied-files`, `x-special/gnome-copied-files`, and `text/uri-list`; handles cross-drive NTFS/ext4 moves and broken symlinks)
   - `F2` Rename, `Ctrl+Shift+N` New Folder, New Text Document, `Ctrl+H` Show/Hide Hidden Files (announced as `"Hidden"`), `Alt+Enter` Properties, `Sort By` Name / Date Modified / Type / Size
 
 ---
@@ -107,6 +108,9 @@ mintshell shortcuts install  # Register non-conflicting shortcuts (backs up firs
 mintshell shortcuts restore  # Restore original shortcuts
 mintshell config path        # Show config file path
 mintshell config reset       # Reset config & Run history to defaults
+mintshell update --check     # Check GitHub Releases for a newer version
+mintshell update [--yes]     # Download, verify/build, and install latest release
+mintshell update --rollback  # Restore previous binary backup (~/.local/bin/mintshell.bak)
 mintshell --version
 mintshell --help
 ```
@@ -119,7 +123,10 @@ mintshell --help
 - `Alt+D` or `Ctrl+L`: Focus Address Bar
 - `Ctrl+F`: Filter current folder (`Escape` clears filter and returns focus to file list)
 - `Ctrl+Shift+F`: Recursive search in subfolders
-- Typing letters in the file list: First-letter jump (Windows Explorer style)
+- Typing letters in the file list: First-letter cycling (press the same letter repeatedly to cycle all matching items; type distinct letters to match a prefix)
+- `Ctrl+Space`: Toggle selection on focused item (multi-select)
+- `Ctrl+Up` / `Ctrl+Down`: Move focus without changing selection
+- `Ctrl+,`: Speech & Hints Preferences (`Minimal` / `Normal` / `Verbose`, extra hints, daily update check)
 - `F5`: Refresh | `F2`: Rename | `Alt+Enter`: Properties
 - `Delete`: Recycle Bin (Trash) | `Shift+Delete`: Permanent delete (with confirmation)
 - `Ctrl+C` / `Ctrl+X` / `Ctrl+V`: Copy / Cut / Paste | `Ctrl+A`: Select all
@@ -134,7 +141,9 @@ When `Super + D` hides windows on MATE/Marco, focus moves to the desktop area. T
 ## Configuration, Revert & Uninstall
 
 All user files stay strictly inside `~/.config/mintshell/`:
-- `config.json` — commands (`file_manager_cmd`, `settings_cmd`, `lock_cmd`), `volume_step`, `max_search_results`, `shortcuts`
+- `config.json` — commands (`file_manager_cmd`, `settings_cmd`, `lock_cmd`), `volume_step`, `max_search_results`, `verbosity`, `show_hints`, `auto_check_updates`, `shortcuts`
+- `file_clipboard.json` — persistent cross-window Copy/Cut file clipboard (`0600`)
+- `update_state.json` — timestamp of last successful update check (`0600`)
 - `run_history.json` — Run dialog command history (capped at 100 entries, `0600`)
 - `shortcuts_backup.json` — `dconf` backup created before registering shortcuts
 - `mintshell.log` — secret-redacted log (`0600`, rotated at 512 KiB; never logs Wi-Fi or archive passwords)
@@ -174,8 +183,9 @@ mintshell config reset
 - `src/audio.rs` — PipeWire/PulseAudio volume control (`pactl`)
 - `src/system_status.rs` — UPower battery/power profiles, BlueZ Bluetooth, `org.mate.ScreenSaver`
 - `src/tray.rs` — Deduplicated KDE StatusNotifierItem + XApp StatusIcon reader (900 ms timeout per item)
-- `src/ui/` — Run dialog, Application Search, Quick Settings & Notification Area, Window Switcher
-- `src/files/` — MintShell Files (`mod.rs`, `fs_ops.rs`, `archive.rs`, `ui.rs`)
+- `src/updater.rs` — Safe HTTPS GitHub Releases updater (semver, SHA-256 verification / source tarball validation, atomic swap & rollback)
+- `src/ui/` — Run dialog, Application Search, Quick Settings & Notification Area, Window Switcher, Task Manager, Clipboard History, Update dialog
+- `src/files/` — MintShell Files (`mod.rs`, `clipboard.rs`, `fs_ops.rs`, `archive.rs`, `ui.rs`)
 - `scripts/test_atspi.py` — Live AT-SPI accessibility audit tool
 
 See [docs/REPORT.md](docs/REPORT.md) for full build, functional, reliability, performance, and AT-SPI test results.

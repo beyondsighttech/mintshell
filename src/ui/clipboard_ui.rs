@@ -33,9 +33,12 @@ pub fn open(app: &Application) {
         .default_width(520)
         .default_height(440)
         .build();
+    let cfg = crate::config::AppConfig::load();
+    let show_hints = cfg.show_hints;
     a11y::set_label(&window, "Clipboard History");
-    a11y::set_description(
+    a11y::set_hint_description(
         &window,
+        cfg.show_hints,
         "Saved text clipboard entries (private, local only). Use Up and Down arrows to select, Enter to copy back to clipboard, Delete to remove, Escape to close.",
     );
 
@@ -102,8 +105,13 @@ pub fn open(app: &Application) {
             list_box.remove_all();
             let list = items.borrow();
             if list.is_empty() {
+                let empty_text = if show_hints {
+                    "Clipboard history is empty. Copy text anywhere and press Super+V to save it."
+                } else {
+                    "Clipboard history is empty."
+                };
                 let lbl = Label::builder()
-                    .label("Clipboard history is empty. Copy text anywhere and press Super+V to save it.")
+                    .label(empty_text)
                     .halign(Align::Start)
                     .wrap(true)
                     .build();
@@ -117,7 +125,11 @@ pub fn open(app: &Application) {
                 list_box.append(&row);
                 copy_btn.set_sensitive(false);
                 remove_btn.set_sensitive(false);
-                status_label.set_text("0 saved items. Text is stored locally in private config and never logged.");
+                status_label.set_text(if show_hints {
+                    "0 saved items. Text is stored locally in private config and never logged."
+                } else {
+                    "0 saved items"
+                });
             } else {
                 for entry in list.iter() {
                     let preview = clipboard::preview_label(entry);
@@ -136,11 +148,16 @@ pub fn open(app: &Application) {
                 }
                 copy_btn.set_sensitive(true);
                 remove_btn.set_sensitive(true);
-                status_label.set_text(&format!(
-                    "{} saved item{}. Enter copies back, Delete removes.",
-                    list.len(),
-                    if list.len() == 1 { "" } else { "s" }
-                ));
+                let plural = if list.len() == 1 { "" } else { "s" };
+                let msg = if show_hints {
+                    format!(
+                        "{} saved item{plural}. Enter copies back, Delete removes.",
+                        list.len()
+                    )
+                } else {
+                    format!("{} saved item{plural}", list.len())
+                };
+                status_label.set_text(&msg);
                 if let Some(first) = list_box.row_at_index(0) {
                     list_box.select_row(Some(&first));
                 }

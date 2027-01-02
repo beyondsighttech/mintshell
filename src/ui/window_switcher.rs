@@ -32,9 +32,11 @@ pub fn open(app: &Application) {
         .default_width(520)
         .default_height(380)
         .build();
+    let cfg = crate::config::AppConfig::load();
     a11y::set_label(&window, "Window Switcher");
-    a11y::set_description(
+    a11y::set_hint_description(
         &window,
+        cfg.show_hints,
         "Choose an open window with Up, Down, Left, or Right arrows. Press Enter to switch or Escape to cancel.",
     );
 
@@ -94,11 +96,17 @@ pub fn open(app: &Application) {
                 status_label.set_text("No open windows found.");
                 switch_btn.set_sensitive(false);
             } else {
-                status_label.set_text(&format!(
-                    "{} open window{}. Arrow keys navigate, Enter switches, Escape cancels.",
-                    list.len(),
-                    if list.len() == 1 { "" } else { "s" }
-                ));
+                let plural = if list.len() == 1 { "" } else { "s" };
+                let msg = if cfg.show_hints {
+                    format!(
+                        "{} open window{}. Arrow keys navigate, Enter switches, Escape cancels.",
+                        list.len(),
+                        plural
+                    )
+                } else {
+                    format!("{} open window{}", list.len(), plural)
+                };
+                status_label.set_text(&msg);
                 for win in &list {
                     let text = win.display_label();
                     let lbl = Label::builder()

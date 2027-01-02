@@ -7,17 +7,19 @@ use gtk4::gio::{Menu, SimpleAction};
 use gtk4::glib::Propagation;
 use gtk4::prelude::*;
 use gtk4::{
-    AccessibleRole, Align, Application, ApplicationWindow, Box as GtkBox, Button, Entry,
-    EventControllerKey, GestureClick, Label, ListBox, ListBoxRow, Orientation, Paned,
-    PasswordEntry, PopoverMenu, PopoverMenuBar, ScrolledWindow, SearchEntry, SelectionMode,
-    Separator, Window,
+    AccessibleRole, Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton,
+    Entry, EventControllerKey, GestureClick, Label, ListBox, ListBoxRow, Orientation, Paned,
+    PasswordEntry, PopoverMenu, PopoverMenuBar, PropagationPhase, ScrolledWindow, SearchEntry,
+    SelectionMode, Separator, Window,
 };
 
 use crate::a11y;
+use crate::config::{AppConfig, Verbosity};
 use crate::error::AppError;
 use crate::files::archive::{self, ArchiveFormat};
+use crate::files::clipboard as file_clipboard;
 use crate::files::{
-    ClipboardMode, ClipboardState, FileItem, SidebarPlace, SortColumn, SortOrder, TrashEntry,
+    self, ClipboardMode, ClipboardState, FileItem, SidebarPlace, SortColumn, SortOrder, TrashEntry,
     fs_ops,
 };
 use crate::launcher;
@@ -34,18 +36,24 @@ struct ExplorerState {
     back_stack: Vec<HistoryEntry>,
     forward_stack: Vec<HistoryEntry>,
     items: Vec<FileItem>,
+    names_lower: Vec<String>,
     in_trash: bool,
     trash_items: Vec<TrashEntry>,
     sidebar: Vec<SidebarPlace>,
-    clipboard: Option<ClipboardState>,
     show_hidden: bool,
     sort_col: SortColumn,
     sort_order: SortOrder,
     filter: String,
+    verbosity: Verbosity,
+    show_hints: bool,
+    pending_status: Option<String>,
+    typeahead_buf: String,
+    typeahead_ts: std::time::Instant,
     active_popover: Option<PopoverMenu>,
 }
 
 pub fn open(app: &Application, initial_path: Option<PathBuf>) {
+    let cfg = AppConfig::load();
     let start_dir = initial_path
         .filter(|p| p.is_dir())
         .unwrap_or_else(fs_ops::home_dir);
@@ -58,9 +66,10 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         .default_height(600)
         .build();
     a11y::set_label(&window, "MintShell Files");
-    a11y::set_description(
+    a11y::set_hint_description(
         &window,
-        "Classic keyboard-accessible file manager. Use arrows to browse, Enter to open, Shift+F10 or Menu for context menu, Backspace to go up, F2 to rename, Delete for Recycle Bin.",
+        cfg.show_hints,
+        "Classic keyboard-accessible file manager. Use arrows to browse, Ctrl+Space to toggle selection, Enter to open, Shift+F10 or Menu for context menu, Backspace to go up, F2 to rename, Delete for Recycle Bin.",
     );
 
     let root = GtkBox::builder()
@@ -85,30 +94,36 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         .build();
 
     let back_btn = Button::with_label("Back");
-    a11y::set_label(&back_btn, "Back (Alt+Left)");
+    a11y::set_label(&back_btn, "Back");
+    a11y::set_hint_description(&back_btn, cfg.show_hints, "Go back (Alt+Left)");
     back_btn.set_sensitive(false);
 
     let forward_btn = Button::with_label("Forward");
-    a11y::set_label(&forward_btn, "Forward (Alt+Right)");
+    a11y::set_label(&forward_btn, "Forward");
+    a11y::set_hint_description(&forward_btn, cfg.show_hints, "Go forward (Alt+Right)");
     forward_btn.set_sensitive(false);
 
     let up_btn = Button::with_label("Up");
-    a11y::set_label(&up_btn, "Up one folder (Alt+Up or Backspace)");
+    a11y::set_label(&up_btn, "Up one folder");
+    a11y::set_hint_description(&up_btn, cfg.show_hints, "Alt+Up or Backspace");
 
     let refresh_btn = Button::with_label("Refresh");
-    a11y::set_label(&refresh_btn, "Refresh folder (F5)");
+    a11y::set_label(&refresh_btn, "Refresh");
+    a11y::set_hint_description(&refresh_btn, cfg.show_hints, "Refresh folder (F5)");
 
     let addr_entry = Entry::builder()
         .hexpand(true)
         .text(start_dir.to_string_lossy().as_ref())
         .build();
-    a11y::set_label(&addr_entry, "Address bar (Alt+D)");
+    a11y::set_label(&addr_entry, "Address bar");
+    a11y::set_hint_description(&addr_entry, cfg.show_hints, "Alt+D or Ctrl+L");
 
     let search_entry = SearchEntry::builder()
         .width_chars(18)
         .placeholder_text("Filter folder...")
         .build();
-    a11y::set_label(&search_entry, "Filter current folder (Ctrl+F)");
+    a11y::set_label(&search_entry, "Filter current folder");
+    a11y::set_hint_description(&search_entry, cfg.show_hints, "Ctrl+F");
 
     toolbar.append(&back_btn);
     toolbar.append(&forward_btn);
@@ -177,9 +192,10 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         .activate_on_single_click(false)
         .build();
     a11y::set_label(&file_list, "Files and folders");
-    a11y::set_description(
+    a11y::set_hint_description(
         &file_list,
-        "Single Tab stop. Use Up and Down arrows to move between files, Enter to open, Shift+F10 or Menu for context menu, Delete for Recycle Bin, F2 to rename.",
+        cfg.show_hints,
+        "Single Tab stop. Use Up and Down arrows to move, Ctrl+Up and Ctrl+Down to move without changing selection, Ctrl+Space to toggle selection, Enter to open, Shift+F10 or Menu for context menu.",
     );
 
     let file_scroll = ScrolledWindow::builder()
@@ -212,32 +228,43 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         back_stack: Vec::new(),
         forward_stack: Vec::new(),
         items: Vec::new(),
+        names_lower: Vec::new(),
         in_trash: false,
         trash_items: Vec::new(),
         sidebar: fs_ops::sidebar_places(),
-        clipboard: None,
         show_hidden: false,
         sort_col: SortColumn::Name,
         sort_order: SortOrder::Asc,
         filter: String::new(),
+        verbosity: cfg.verbosity,
+        show_hints: cfg.show_hints,
+        pending_status: None,
+        typeahead_buf: String::new(),
+        typeahead_ts: std::time::Instant::now(),
         active_popover: None,
     }));
     let load_gen = Rc::new(Cell::new(0u64));
 
-    // Populate Quick Access sidebar.
-    {
-        let st = state.borrow();
-        for place in &st.sidebar {
-            let lbl = Label::builder()
-                .label(&place.label)
-                .halign(Align::Start)
-                .build();
-            lbl.add_css_class("mintshell-row");
-            let row = ListBoxRow::builder().child(&lbl).build();
-            a11y::set_label(&row, &format!("{}, {}", place.label, place.path.display()));
-            sidebar_list.append(&row);
-        }
-    }
+    let populate_sidebar = {
+        let sidebar_list = sidebar_list.clone();
+        let state = state.clone();
+        Rc::new(move || {
+            sidebar_list.remove_all();
+            let st = state.borrow();
+            let verb = st.verbosity;
+            for place in &st.sidebar {
+                let lbl = Label::builder()
+                    .label(&place.label)
+                    .halign(Align::Start)
+                    .build();
+                lbl.add_css_class("mintshell-row");
+                let row = ListBoxRow::builder().child(&lbl).build();
+                a11y::set_label(&row, &place.accessible_label_for(verb));
+                sidebar_list.append(&row);
+            }
+        })
+    };
+    populate_sidebar();
 
     let announce_status = {
         let status_label = status_label.clone();
@@ -263,11 +290,11 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         let state = state.clone();
         let file_list = file_list.clone();
         let status_label = status_label.clone();
-        move || {
+        move || -> String {
             let st = state.borrow();
-            let total = st.items.len();
             let selected = file_list.selected_rows().len();
-            let clip_text = match &st.clipboard {
+            let active_clip = file_clipboard::load_clipboard();
+            let clip_text = match &active_clip {
                 Some(c) if !c.paths.is_empty() => format!(
                     " | Clipboard: {} ({})",
                     c.paths.len(),
@@ -279,12 +306,39 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                 ),
                 _ => String::new(),
             };
-            let hidden_text = if st.show_hidden { " | Hidden shown" } else { "" };
-            let text = format!(
-                "{total} item{} | {selected} selected{clip_text}{hidden_text}",
-                if total == 1 { "" } else { "s" }
-            );
+            let text = if st.in_trash {
+                let total = st.trash_items.len();
+                let plural = if total == 1 { "" } else { "s" };
+                let sel_text = if selected > 0 {
+                    format!(" | {selected} selected")
+                } else {
+                    String::new()
+                };
+                let hint = if st.show_hints {
+                    ". Enter restores, Delete removes permanently."
+                } else {
+                    ""
+                };
+                format!("Recycle Bin: {total} item{plural}{sel_text}{hint}")
+            } else {
+                let total = st.items.len();
+                let plural = if total == 1 { "" } else { "s" };
+                match st.verbosity {
+                    Verbosity::Minimal => {
+                        if selected > 0 {
+                            format!("{total} item{plural}, {selected} selected{clip_text}")
+                        } else {
+                            format!("{total} item{plural}{clip_text}")
+                        }
+                    }
+                    Verbosity::Normal | Verbosity::Verbose => {
+                        let hidden_text = if st.show_hidden { " | Hidden shown" } else { "" };
+                        format!("{total} item{plural} | {selected} selected{clip_text}{hidden_text}")
+                    }
+                }
+            };
             status_label.set_text(&text);
+            text
         }
     };
 
@@ -304,7 +358,7 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         let load_gen = load_gen.clone();
         let update_status_summary = update_status_summary.clone();
         Rc::new(move |announce_loaded: bool, focus_path: Option<PathBuf>| {
-            let (dir, in_trash, show_hidden, filter, sort_col, sort_order, has_back, has_fwd) = {
+            let (dir, in_trash, show_hidden, filter, sort_col, sort_order, has_back, has_fwd, verbosity) = {
                 let st = state.borrow();
                 (
                     st.current_dir.clone(),
@@ -315,6 +369,7 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                     st.sort_order,
                     !st.back_stack.is_empty(),
                     !st.forward_stack.is_empty(),
+                    st.verbosity,
                 )
             };
 
@@ -332,6 +387,7 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                 let file_list_c = file_list.clone();
                 let error_label_c = error_label.clone();
                 let status_label_c = status_label.clone();
+                let update_summary_c = update_status_summary.clone();
                 ui::spawn_bg(fs_ops::list_trash, move |trash_items| {
                     if load_gen_c.get() != generation {
                         return;
@@ -342,8 +398,14 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                     file_list_c.remove_all();
                     error_label_c.set_visible(false);
                     let count = trash_items.len();
+                    let focus_idx = focus_path
+                        .as_ref()
+                        .and_then(|fp| trash_items.iter().position(|it| it.trash_file_path == *fp))
+                        .unwrap_or(0);
+                    let names_lower: Vec<String> =
+                        trash_items.iter().map(|t| t.name.to_lowercase()).collect();
                     for item in &trash_items {
-                        let text = item.accessible_label();
+                        let text = item.accessible_label_for(verbosity);
                         let lbl = Label::builder()
                             .label(&text)
                             .halign(Align::Start)
@@ -368,23 +430,26 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                         a11y::set_label(&row, "Recycle Bin is empty.");
                         file_list_c.append(&row);
                     }
-                    {
+                    let pending = {
                         let mut st = state_c.borrow_mut();
                         st.items.clear();
+                        st.names_lower = names_lower;
+                        st.typeahead_buf.clear();
                         st.trash_items = trash_items;
-                    }
+                        st.pending_status.take()
+                    };
                     if count > 0
-                        && let Some(r) = file_list_c.row_at_index(0)
+                        && let Some(r) = file_list_c.row_at_index(focus_idx as i32)
                     {
                         file_list_c.select_row(Some(&r));
                         if announce_loaded {
                             r.grab_focus();
                         }
                     }
-                    status_label_c.set_text(&format!(
-                        "Recycle Bin: {count} item{}. Enter restores, Delete removes permanently.",
-                        if count == 1 { "" } else { "s" }
-                    ));
+                    let base = update_summary_c();
+                    if let Some(msg) = pending {
+                        status_label_c.set_text(&format!("{msg} — {base}"));
+                    }
                 });
                 return;
             }
@@ -466,7 +531,7 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                                 row_box.append(&mod_lbl);
 
                                 let row = ListBoxRow::builder().child(&row_box).build();
-                                a11y::set_label(&row, &item.accessible_label());
+                                a11y::set_label(&row, &item.accessible_label_for(verbosity));
                                 file_list_c.append(&row);
                             }
 
@@ -485,7 +550,15 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                                 file_list_c.append(&row);
                             }
 
-                            state_c.borrow_mut().items = items;
+                            let names_lower: Vec<String> =
+                                items.iter().map(|it| it.name.to_lowercase()).collect();
+                            let pending = {
+                                let mut st = state_c.borrow_mut();
+                                st.items = items;
+                                st.names_lower = names_lower;
+                                st.typeahead_buf.clear();
+                                st.pending_status.take()
+                            };
 
                             if count > 0
                                 && let Some(r) = file_list_c.row_at_index(focus_idx as i32)
@@ -495,8 +568,10 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                                     r.grab_focus();
                                 }
                             }
-                            update_summary_c();
-                            if announce_loaded {
+                            let base = update_summary_c();
+                            if let Some(msg) = pending {
+                                status_label_c.set_text(&format!("{msg} — {base}"));
+                            } else if announce_loaded {
                                 a11y::announce_polite(
                                     &status_label_c,
                                     &format!(
@@ -507,7 +582,12 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                             }
                         }
                         Err(e) => {
-                            state_c.borrow_mut().items.clear();
+                            let mut st = state_c.borrow_mut();
+                            st.items.clear();
+                            st.names_lower.clear();
+                            st.typeahead_buf.clear();
+                            st.pending_status = None;
+                            drop(st);
                             let msg = e.to_string();
                             error_label_c.set_text(&msg);
                             error_label_c.set_visible(true);
@@ -581,7 +661,10 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
             file_list
                 .selected_rows()
                 .into_iter()
-                .filter_map(|r| st.items.get(r.index() as usize).map(|i| i.path.clone()))
+                .filter_map(|r| {
+                    let idx = usize::try_from(r.index()).ok()?;
+                    st.items.get(idx).map(|i| i.path.clone())
+                })
                 .collect()
         })
     };
@@ -597,7 +680,10 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                 file_list
                     .selected_rows()
                     .into_iter()
-                    .filter_map(|r| st.trash_items.get(r.index() as usize).cloned())
+                    .filter_map(|r| {
+                        let idx = usize::try_from(r.index()).ok()?;
+                        st.trash_items.get(idx).cloned()
+                    })
                     .collect()
             };
             if entries.is_empty() {
@@ -702,8 +788,17 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         let navigate_to = navigate_to.clone();
         let do_refresh = do_refresh.clone();
         Rc::new(move || {
-            let root_dir = state.borrow().current_dir.clone();
-            show_recursive_search_dialog(&window, root_dir, navigate_to.clone(), do_refresh.clone());
+            let (root_dir, show_hints) = {
+                let st = state.borrow();
+                (st.current_dir.clone(), st.show_hints)
+            };
+            show_recursive_search_dialog(
+                &window,
+                root_dir,
+                show_hints,
+                navigate_to.clone(),
+                do_refresh.clone(),
+            );
         })
     };
 
@@ -812,26 +907,40 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         let update_status_summary = update_status_summary.clone();
         let announce_status = announce_status.clone();
         Rc::new(move |mode: ClipboardMode| {
+            if state.borrow().in_trash {
+                announce_status("Cannot copy or cut from Recycle Bin. Restore first.", true);
+                return;
+            }
             let paths = selected_paths();
             if paths.is_empty() {
                 announce_status("Select one or more items first.", true);
                 return;
             }
             let count = paths.len();
-            state.borrow_mut().clipboard = Some(ClipboardState { mode, paths });
-            update_status_summary();
+            let clip = ClipboardState { mode, paths };
+            let disk_err = file_clipboard::write_file_clipboard(&clip).err();
             let verb = if mode == ClipboardMode::Copy {
                 "Copied"
             } else {
                 "Cut"
             };
-            announce_status(
-                &format!(
-                    "{verb} {count} item{} to clipboard.",
+            let verbosity = state.borrow().verbosity;
+            let _ = update_status_summary();
+            if let Some(e) = disk_err {
+                announce_status(
+                    &format!("{verb} {count} in session, but could not persist clipboard: {e}"),
+                    true,
+                );
+                return;
+            }
+            let msg = match verbosity {
+                Verbosity::Minimal => format!("{verb} {count}"),
+                Verbosity::Normal | Verbosity::Verbose => format!(
+                    "{verb} {count} item{}.",
                     if count == 1 { "" } else { "s" }
                 ),
-                false,
-            );
+            };
+            announce_status(&msg, false);
         })
     };
 
@@ -840,46 +949,63 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         let do_refresh = do_refresh.clone();
         let announce_status = announce_status.clone();
         Rc::new(move || {
-            let (in_trash, clip, dest) = {
+            let (in_trash, dest, verbosity) = {
                 let st = state.borrow();
-                (st.in_trash, st.clipboard.clone(), st.current_dir.clone())
+                (st.in_trash, st.current_dir.clone(), st.verbosity)
             };
             if in_trash {
                 announce_status("Cannot paste inside Recycle Bin. Open a folder first.", true);
                 return;
             }
-            let Some(clip) = clip.filter(|c| !c.paths.is_empty()) else {
-                announce_status("Clipboard is empty.", true);
-                return;
-            };
-            let is_cut = clip.mode == ClipboardMode::Cut;
-            let verb = if is_cut { "Moving" } else { "Copying" };
-            announce_status(&format!("{verb} {} item(s)...", clip.paths.len()), false);
-
             let state_c = state.clone();
             let do_refresh_c = do_refresh.clone();
             let announce_c = announce_status.clone();
-            ui::spawn_bg(
-                move || fs_ops::paste_items(&clip.paths, &dest, is_cut),
-                move |res| match res {
-                    Ok(pasted) => {
-                        if is_cut {
-                            state_c.borrow_mut().clipboard = None;
+            file_clipboard::read_file_clipboard_async(move |maybe_clip| {
+                let Some(clip) = maybe_clip.filter(|c| !c.paths.is_empty()) else {
+                    announce_c("Clipboard is empty.", true);
+                    return;
+                };
+                let is_cut = clip.mode == ClipboardMode::Cut;
+                let verb = if is_cut { "Moving" } else { "Copying" };
+                announce_c(&format!("{verb} {} item(s)...", clip.paths.len()), false);
+
+                let clip_for_bg = clip.clone();
+                let state_d = state_c.clone();
+                let do_refresh_d = do_refresh_c.clone();
+                let announce_d = announce_c.clone();
+                ui::spawn_bg(
+                    move || fs_ops::paste_items_tracking(&clip_for_bg.paths, &dest, is_cut),
+                    move |(pasted, moved_sources, maybe_err)| match maybe_err {
+                        None => {
+                            if is_cut {
+                                file_clipboard::clear_file_clipboard_if_matches(&clip);
+                            }
+                            let msg = match verbosity {
+                                Verbosity::Minimal => format!("Pasted {}", pasted.len()),
+                                Verbosity::Normal | Verbosity::Verbose => format!(
+                                    "Pasted {} item{}.",
+                                    pasted.len(),
+                                    if pasted.len() == 1 { "" } else { "s" }
+                                ),
+                            };
+                            state_d.borrow_mut().pending_status = Some(msg.clone());
+                            let focus = pasted.first().cloned();
+                            do_refresh_d(false, focus);
+                            announce_d(&msg, false);
                         }
-                        let focus = pasted.first().cloned();
-                        do_refresh_c(false, focus);
-                        announce_c(
-                            &format!(
-                                "Pasted {} item{}.",
-                                pasted.len(),
-                                if pasted.len() == 1 { "" } else { "s" }
-                            ),
-                            false,
-                        );
-                    }
-                    Err(e) => announce_c(&e.to_string(), true),
-                },
-            );
+                        Some(e) => {
+                            if is_cut && !moved_sources.is_empty() {
+                                file_clipboard::remove_moved_from_cut_clipboard(
+                                    &clip,
+                                    &moved_sources,
+                                );
+                                do_refresh_d(false, pasted.first().cloned());
+                            }
+                            announce_d(&e.to_string(), true);
+                        }
+                    },
+                );
+            });
         })
     };
 
@@ -1399,6 +1525,114 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         let s = do_sort.clone();
         Rc::new(move || s(SortColumn::Size))
     });
+    let do_preferences = {
+        let window = window.clone();
+        let file_list = file_list.clone();
+        let sidebar_list = sidebar_list.clone();
+        let back_btn = back_btn.clone();
+        let forward_btn = forward_btn.clone();
+        let up_btn = up_btn.clone();
+        let refresh_btn = refresh_btn.clone();
+        let addr_entry = addr_entry.clone();
+        let search_entry = search_entry.clone();
+        let state = state.clone();
+        let populate_sidebar = populate_sidebar.clone();
+        let do_refresh = do_refresh.clone();
+        let selected_paths = selected_paths.clone();
+        let announce_status = announce_status.clone();
+        Rc::new(move || {
+            let (cur_verb, cur_hints, in_trash) = {
+                let st = state.borrow();
+                (st.verbosity, st.show_hints, st.in_trash)
+            };
+            let prev_focus_path = if in_trash {
+                let st = state.borrow();
+                file_list
+                    .selected_rows()
+                    .first()
+                    .and_then(|r| usize::try_from(r.index()).ok())
+                    .and_then(|idx| st.trash_items.get(idx).map(|t| t.trash_file_path.clone()))
+            } else {
+                selected_paths().first().cloned()
+            };
+            let prev_sidebar_idx = sidebar_list.selected_row().and_then(|r| usize::try_from(r.index()).ok());
+            let win_c = window.clone();
+            let fl_c = file_list.clone();
+            let sl_c = sidebar_list.clone();
+            let bb_c = back_btn.clone();
+            let fb_c = forward_btn.clone();
+            let ub_c = up_btn.clone();
+            let rb_c = refresh_btn.clone();
+            let ae_c = addr_entry.clone();
+            let se_c = search_entry.clone();
+            let state_c = state.clone();
+            let ps_c = populate_sidebar.clone();
+            let dr_c = do_refresh.clone();
+            let an_c = announce_status.clone();
+            let cur_auto_updates = AppConfig::load().auto_check_updates;
+            show_preferences_dialog(
+                &window,
+                cur_verb,
+                cur_hints,
+                cur_auto_updates,
+                move |new_verb, new_hints, new_auto_updates| {
+                    let mut cfg = match AppConfig::load_strict() {
+                        Ok(c) => c,
+                        Err(e) => {
+                            an_c(&e.to_string(), true);
+                            return;
+                        }
+                    };
+                    cfg.verbosity = new_verb;
+                    cfg.show_hints = new_hints;
+                    cfg.auto_check_updates = new_auto_updates;
+                    if let Err(e) = cfg.save() {
+                        an_c(&format!("Could not save preferences: {e}"), true);
+                        return;
+                    }
+                let hint_word = if new_hints { "hints on" } else { "hints off" };
+                let msg = format!("Speech set to {}, {hint_word}", new_verb.label());
+                {
+                    let mut st = state_c.borrow_mut();
+                    st.verbosity = new_verb;
+                    st.show_hints = new_hints;
+                    st.pending_status = Some(msg.clone());
+                }
+                a11y::set_hint_description(
+                    &win_c,
+                    new_hints,
+                    "Classic keyboard-accessible file manager. Use arrows to browse, Ctrl+Space to toggle selection, Enter to open, Shift+F10 or Menu for context menu, Backspace to go up, F2 to rename, Delete for Recycle Bin.",
+                );
+                a11y::set_hint_description(
+                    &fl_c,
+                    new_hints,
+                    "Single Tab stop. Use Up and Down arrows to move, Ctrl+Up and Ctrl+Down to move without changing selection, Ctrl+Space to toggle selection, Enter to open, Shift+F10 or Menu for context menu.",
+                );
+                a11y::set_hint_description(&bb_c, new_hints, "Go back (Alt+Left)");
+                a11y::set_hint_description(&fb_c, new_hints, "Go forward (Alt+Right)");
+                a11y::set_hint_description(&ub_c, new_hints, "Alt+Up or Backspace");
+                a11y::set_hint_description(&rb_c, new_hints, "Refresh folder (F5)");
+                a11y::set_hint_description(&ae_c, new_hints, "Alt+D or Ctrl+L");
+                a11y::set_hint_description(&se_c, new_hints, "Ctrl+F");
+                ps_c();
+                if let Some(sidx) = prev_sidebar_idx
+                    && let Some(sr) = sl_c.row_at_index(sidx as i32)
+                {
+                    sl_c.select_row(Some(&sr));
+                }
+                dr_c(true, prev_focus_path.clone());
+                an_c(&msg, false);
+            });
+        })
+    };
+
+    add_action("preferences", do_preferences.clone());
+    add_action("check-updates", {
+        let win = window.clone();
+        Rc::new(move || {
+            crate::ui::updater_ui::open_update_check(&win);
+        })
+    });
     add_action("shortcuts-help", {
         let win = window.clone();
         Rc::new(move || {
@@ -1406,11 +1640,15 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                 &win,
                 "MintShell Files Keyboard Shortcuts",
                 "Enter: Open folder or file\n\
+                 Ctrl+Space: Toggle selection on focused item\n\
+                 Ctrl+Up / Ctrl+Down: Move focus without changing selection\n\
+                 Type a letter repeatedly: Cycle matching items\n\
                  Shift+F10 or Menu key: Context menu\n\
                  Backspace or Alt+Up: Parent folder\n\
                  Alt+Left / Alt+Right: Back / Forward\n\
                  Alt+D or Ctrl+L: Focus Address Bar\n\
                  Ctrl+F: Filter current folder\n\
+                 Ctrl+Shift+F: Find in subfolders\n\
                  F5: Refresh\n\
                  F2: Rename\n\
                  Delete: Move to Recycle Bin\n\
@@ -1419,6 +1657,7 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                  Ctrl+A: Select all\n\
                  Ctrl+Shift+N: New folder\n\
                  Ctrl+H: Show or hide hidden files\n\
+                 Ctrl+,: Speech & Hints Preferences\n\
                  Alt+Enter: Properties\n\
                  F10: Focus menu bar\n\
                  Ctrl+Q: Exit MintShell Files",
@@ -1451,12 +1690,8 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                 !paths.is_empty()
             };
             let has_archive = !in_trash && paths.len() == 1 && archive::is_supported_archive(&paths[0]);
-            let has_clip = state
-                .borrow()
-                .clipboard
-                .as_ref()
-                .map(|c| !c.paths.is_empty())
-                .unwrap_or(false);
+            let has_clip = file_clipboard::load_clipboard().is_some()
+                || file_clipboard::has_system_file_clipboard();
 
             let model = build_context_menu_model(in_trash, has_selection, has_archive, has_clip);
             let popover = PopoverMenu::from_model(Some(&model));
@@ -1465,6 +1700,24 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
             if let Some(r) = rect {
                 popover.set_pointing_to(Some(&r));
             }
+            let state_pop = state.clone();
+            let pop_weak = popover.downgrade();
+            popover.connect_closed(move |_| {
+                let Some(pop) = pop_weak.upgrade() else {
+                    return;
+                };
+                if let Some(active) = state_pop.borrow().active_popover.as_ref()
+                    && active == &pop
+                {
+                    state_pop.borrow_mut().active_popover = None;
+                }
+                let pop_unparent = pop.clone();
+                gtk4::glib::idle_add_local_once(move || {
+                    if pop_unparent.parent().is_some() {
+                        pop_unparent.unparent();
+                    }
+                });
+            });
             state.borrow_mut().active_popover = Some(popover.clone());
             popover.popup();
         })
@@ -1521,11 +1774,9 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         let nav = navigate_to.clone();
         let nav_trash = navigate_to_trash.clone();
         sidebar_list.connect_row_activated(move |_, row| {
-            let entry = state
-                .borrow()
-                .sidebar
-                .get(row.index() as usize)
-                .cloned();
+            let entry = usize::try_from(row.index())
+                .ok()
+                .and_then(|idx| state.borrow().sidebar.get(idx).cloned());
             if let Some(p) = entry {
                 if p.is_trash {
                     nav_trash();
@@ -1541,7 +1792,9 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
     }
     {
         let upd = update_status_summary.clone();
-        file_list.connect_selected_rows_changed(move |_| upd());
+        file_list.connect_selected_rows_changed(move |_| {
+            let _ = upd();
+        });
     }
 
     // Right-click context menu.
@@ -1599,9 +1852,132 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         );
     }
 
-    // First-letter type-ahead jump inside file list (Windows Explorer style).
-    let typeahead_buf = Rc::new(RefCell::new(String::new()));
-    let typeahead_ts = Rc::new(Cell::new(std::time::Instant::now()));
+    // Clear type-ahead buffer whenever focus leaves the file list.
+    {
+        let focus_ctrl = gtk4::EventControllerFocus::new();
+        let state_fl = state.clone();
+        focus_ctrl.connect_leave(move |_| {
+            state_fl.borrow_mut().typeahead_buf.clear();
+        });
+        file_list.add_controller(focus_ctrl);
+    }
+
+    // Capture-phase handler on file_list for Ctrl+Space toggle, Ctrl+Up/Down focus move,
+    // and Ctrl+C/X/V/A so GTK4 ListBox defaults never swallow or drop them.
+    {
+        let cap_ctrl = EventControllerKey::new();
+        cap_ctrl.set_propagation_phase(PropagationPhase::Capture);
+        let fl_cap = file_list.clone();
+        let state_cap = state.clone();
+        let cp_cap = do_copy_cut.clone();
+        let ps_cap = do_paste.clone();
+        let status_cap = status_label.clone();
+        let upd_cap = update_status_summary.clone();
+        cap_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            let ctrl = mods.contains(ModifierType::CONTROL_MASK);
+            let alt = mods.contains(ModifierType::ALT_MASK);
+            let shift = mods.contains(ModifierType::SHIFT_MASK);
+            let super_or_meta =
+                mods.contains(ModifierType::SUPER_MASK) || mods.contains(ModifierType::META_MASK);
+            if !ctrl || alt || super_or_meta {
+                return Propagation::Proceed;
+            }
+            // Never intercept keys inside an open PopoverMenu attached to file_list.
+            if let Some(fc) = fl_cap.focus_child()
+                && !fc.is::<ListBoxRow>()
+            {
+                return Propagation::Proceed;
+            }
+            match key {
+                Key::space | Key::KP_Space if !shift => {
+                    state_cap.borrow_mut().typeahead_buf.clear();
+                    let target_row = fl_cap
+                        .focus_child()
+                        .and_then(|w| w.downcast::<ListBoxRow>().ok())
+                        .or_else(|| fl_cap.row_at_index(0));
+                    if let Some(row) = target_row
+                        && row.is_selectable()
+                    {
+                        let (verb, item_name) = {
+                            let st = state_cap.borrow();
+                            let name = usize::try_from(row.index())
+                                .ok()
+                                .and_then(|idx| {
+                                    if st.in_trash {
+                                        st.trash_items.get(idx).map(|t| t.name.clone())
+                                    } else {
+                                        st.items.get(idx).map(|i| i.name.clone())
+                                    }
+                                })
+                                .unwrap_or_default();
+                            (st.verbosity, name)
+                        };
+
+                        let now_selected = if row.is_selected() {
+                            fl_cap.unselect_row(&row);
+                            false
+                        } else {
+                            fl_cap.select_row(Some(&row));
+                            true
+                        };
+                        if !row.has_focus() {
+                            row.grab_focus();
+                        }
+                        let base_summary = upd_cap();
+                        let state_word = if now_selected { "Selected" } else { "Unselected" };
+                        let prefix = if verb == Verbosity::Minimal || item_name.is_empty() {
+                            state_word.to_string()
+                        } else {
+                            format!("{state_word} {item_name}")
+                        };
+                        status_cap.set_text(&format!("{prefix} — {base_summary}"));
+                        return Propagation::Stop;
+                    }
+                    Propagation::Proceed
+                }
+                Key::Down | Key::Up if !shift => {
+                    state_cap.borrow_mut().typeahead_buf.clear();
+                    let cur = fl_cap
+                        .focus_child()
+                        .and_then(|w| w.downcast::<ListBoxRow>().ok())
+                        .map(|r| r.index())
+                        .unwrap_or(0)
+                        .max(0);
+                    let next = if key == Key::Down {
+                        cur.saturating_add(1)
+                    } else {
+                        cur.saturating_sub(1)
+                    };
+                    if let Some(row) = fl_cap.row_at_index(next) {
+                        row.grab_focus();
+                    }
+                    Propagation::Stop
+                }
+                Key::c | Key::C if !shift => {
+                    state_cap.borrow_mut().typeahead_buf.clear();
+                    cp_cap(ClipboardMode::Copy);
+                    Propagation::Stop
+                }
+                Key::x | Key::X if !shift => {
+                    state_cap.borrow_mut().typeahead_buf.clear();
+                    cp_cap(ClipboardMode::Cut);
+                    Propagation::Stop
+                }
+                Key::v | Key::V if !shift => {
+                    state_cap.borrow_mut().typeahead_buf.clear();
+                    ps_cap();
+                    Propagation::Stop
+                }
+                Key::a | Key::A if !shift => {
+                    state_cap.borrow_mut().typeahead_buf.clear();
+                    fl_cap.select_all();
+                    Propagation::Stop
+                }
+                _ => Propagation::Proceed,
+            }
+        });
+        file_list.add_controller(cap_ctrl);
+    }
 
     // File list specific keys (Enter, Backspace, Delete, Shift+Delete, F2, Shift+F10, Menu, type-ahead).
     {
@@ -1615,30 +1991,40 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         let show_ctx = show_context_menu.clone();
         let state_ta = state.clone();
         let fl_ta = file_list.clone();
-        let buf_ta = typeahead_buf.clone();
-        let ts_ta = typeahead_ts.clone();
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             let shift = mods.contains(ModifierType::SHIFT_MASK);
             let alt = mods.contains(ModifierType::ALT_MASK);
             let ctrl = mods.contains(ModifierType::CONTROL_MASK);
+            let super_or_meta =
+                mods.contains(ModifierType::SUPER_MASK) || mods.contains(ModifierType::META_MASK);
             match key {
-                Key::Return | Key::KP_Enter if alt => {
+                Key::Up | Key::Down | Key::Page_Up | Key::Page_Down | Key::Home | Key::End
+                | Key::Tab | Key::ISO_Left_Tab | Key::Escape => {
+                    state_ta.borrow_mut().typeahead_buf.clear();
+                    Propagation::Proceed
+                }
+                Key::Return | Key::KP_Enter if alt && !ctrl && !super_or_meta => {
+                    state_ta.borrow_mut().typeahead_buf.clear();
                     pr();
                     Propagation::Stop
                 }
-                Key::Return | Key::KP_Enter => {
+                Key::Return | Key::KP_Enter if !ctrl && !alt && !super_or_meta => {
+                    state_ta.borrow_mut().typeahead_buf.clear();
                     os();
                     Propagation::Stop
                 }
-                Key::BackSpace => {
+                Key::BackSpace if !ctrl && !alt && !super_or_meta => {
+                    state_ta.borrow_mut().typeahead_buf.clear();
                     gu();
                     Propagation::Stop
                 }
-                Key::Delete if shift => {
+                Key::Delete if shift && !ctrl && !alt && !super_or_meta => {
+                    state_ta.borrow_mut().typeahead_buf.clear();
                     pd();
                     Propagation::Stop
                 }
-                Key::Delete => {
+                Key::Delete if !ctrl && !alt && !super_or_meta => {
+                    state_ta.borrow_mut().typeahead_buf.clear();
                     if state_ta.borrow().in_trash {
                         pd();
                     } else {
@@ -1646,58 +2032,55 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                     }
                     Propagation::Stop
                 }
-                Key::F2 => {
+                Key::F2 if !ctrl && !alt && !super_or_meta => {
+                    state_ta.borrow_mut().typeahead_buf.clear();
                     rn();
                     Propagation::Stop
                 }
                 Key::Menu => {
+                    state_ta.borrow_mut().typeahead_buf.clear();
                     show_ctx(None);
                     Propagation::Stop
                 }
-                Key::F10 if shift => {
+                Key::F10 if shift && !ctrl && !alt && !super_or_meta => {
+                    state_ta.borrow_mut().typeahead_buf.clear();
                     show_ctx(None);
                     Propagation::Stop
                 }
-                other if !ctrl && !alt => {
+                other if !ctrl && !alt && !super_or_meta => {
                     if let Some(ch) = other.to_unicode()
-                        && ch.is_alphanumeric()
+                        && (ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+                        && let Some(ch_lower) = ch.to_lowercase().next()
                     {
                         let now = std::time::Instant::now();
-                        let mut buf = buf_ta.borrow_mut();
-                        if now.duration_since(ts_ta.get()).as_millis() > 800 {
-                            buf.clear();
-                        }
-                        ts_ta.set(now);
-                        buf.push(ch.to_ascii_lowercase());
-                        let prefix = buf.clone();
-                        drop(buf);
+                        let cur = fl_ta
+                            .focus_child()
+                            .and_then(|w| w.downcast::<ListBoxRow>().ok())
+                            .and_then(|r| usize::try_from(r.index()).ok())
+                            .unwrap_or(0);
 
-                        let st = state_ta.borrow();
-                        let names: Vec<String> = if st.in_trash {
-                            st.trash_items.iter().map(|t| t.name.to_ascii_lowercase()).collect()
-                        } else {
-                            st.items.iter().map(|i| i.name.to_ascii_lowercase()).collect()
+                        let (found, next_buf) = {
+                            let mut st = state_ta.borrow_mut();
+                            if now.duration_since(st.typeahead_ts).as_millis() > 800 {
+                                st.typeahead_buf.clear();
+                            }
+                            st.typeahead_ts = now;
+                            let prev_buf = st.typeahead_buf.clone();
+                            files::typeahead_match_index(&st.names_lower, cur, &prev_buf, ch_lower)
                         };
-                        drop(st);
+                        state_ta.borrow_mut().typeahead_buf = next_buf;
 
-                        if !names.is_empty() {
-                            let cur = fl_ta.selected_row().map(|r| r.index() as usize).unwrap_or(0);
-                            let start = if prefix.len() == 1 {
-                                (cur + 1) % names.len()
-                            } else {
-                                cur
-                            };
-                            let found = (0..names.len())
-                                .map(|off| (start + off) % names.len())
-                                .find(|&idx| names[idx].starts_with(&prefix));
-                            if let Some(idx) = found
-                                && let Some(row) = fl_ta.row_at_index(idx as i32)
-                            {
+                        if let Some(idx) = found
+                            && let Some(row) = fl_ta.row_at_index(idx as i32)
+                        {
+                            let already_sole =
+                                row.is_selected() && fl_ta.selected_rows().len() == 1;
+                            if !already_sole {
                                 fl_ta.unselect_all();
                                 fl_ta.select_row(Some(&row));
-                                row.grab_focus();
-                                return Propagation::Stop;
                             }
+                            row.grab_focus();
+                            return Propagation::Stop;
                         }
                     }
                     Propagation::Proceed
@@ -1715,43 +2098,46 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
         let gf = go_forward.clone();
         let gu = go_up.clone();
         let dr = do_refresh.clone();
-        let cp = do_copy_cut.clone();
-        let ps = do_paste.clone();
         let nf = do_new_folder.clone();
         let th = do_toggle_hidden.clone();
         let addr = addr_entry.clone();
         let search = search_entry.clone();
-        let fl = file_list.clone();
-        let upd = update_status_summary.clone();
         let win_weak = window.downgrade();
 
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             let ctrl = mods.contains(ModifierType::CONTROL_MASK);
             let shift = mods.contains(ModifierType::SHIFT_MASK);
             let alt = mods.contains(ModifierType::ALT_MASK);
+            let super_or_meta =
+                mods.contains(ModifierType::SUPER_MASK) || mods.contains(ModifierType::META_MASK);
+            if super_or_meta {
+                return Propagation::Proceed;
+            }
 
-            if key == Key::F5 {
+            if key == Key::F5 && !ctrl && !alt && !shift {
                 dr(true, None);
                 return Propagation::Stop;
             }
-            if alt && key == Key::Left {
+            if alt && !ctrl && !shift && key == Key::Left {
                 gb();
                 return Propagation::Stop;
             }
-            if alt && key == Key::Right {
+            if alt && !ctrl && !shift && key == Key::Right {
                 gf();
                 return Propagation::Stop;
             }
-            if alt && key == Key::Up {
+            if alt && !ctrl && !shift && key == Key::Up {
                 gu();
                 return Propagation::Stop;
             }
-            if (alt && matches!(key, Key::d | Key::D)) || (ctrl && matches!(key, Key::l | Key::L)) {
+            if (alt && !ctrl && !shift && matches!(key, Key::d | Key::D))
+                || (ctrl && !alt && !shift && matches!(key, Key::l | Key::L))
+            {
                 addr.grab_focus();
                 addr.select_region(0, -1);
                 return Propagation::Stop;
             }
-            if ctrl && shift && matches!(key, Key::f | Key::F) {
+            if ctrl && shift && !alt && matches!(key, Key::f | Key::F) {
                 if let Some(w) = win_weak.upgrade()
                     && let Some(act) = w.lookup_action("find-subfolders")
                 {
@@ -1759,44 +2145,31 @@ pub fn open(app: &Application, initial_path: Option<PathBuf>) {
                 }
                 return Propagation::Stop;
             }
-            if ctrl && matches!(key, Key::f | Key::F) {
+            if ctrl && !shift && !alt && matches!(key, Key::f | Key::F) {
                 search.grab_focus();
                 return Propagation::Stop;
             }
-            if ctrl && shift && matches!(key, Key::n | Key::N) {
+            if ctrl && shift && !alt && matches!(key, Key::n | Key::N) {
                 nf();
                 return Propagation::Stop;
             }
-            if ctrl && matches!(key, Key::h | Key::H) {
+            if ctrl && !shift && !alt && matches!(key, Key::h | Key::H) {
                 th();
                 return Propagation::Stop;
             }
-            if ctrl && matches!(key, Key::q | Key::Q) {
+            if ctrl && !shift && !alt && key == Key::comma {
+                if let Some(w) = win_weak.upgrade()
+                    && let Some(act) = w.lookup_action("preferences")
+                {
+                    act.activate(None);
+                }
+                return Propagation::Stop;
+            }
+            if ctrl && !shift && !alt && matches!(key, Key::q | Key::Q) {
                 if let Some(w) = win_weak.upgrade() {
                     w.close();
                 }
                 return Propagation::Stop;
-            }
-            // Only intercept clipboard/select-all when the file list has focus,
-            // so typing inside the Address bar or Search box keeps native editing.
-            if fl.has_focus() || fl.focus_child().is_some() {
-                if ctrl && matches!(key, Key::c | Key::C) {
-                    cp(ClipboardMode::Copy);
-                    return Propagation::Stop;
-                }
-                if ctrl && matches!(key, Key::x | Key::X) {
-                    cp(ClipboardMode::Cut);
-                    return Propagation::Stop;
-                }
-                if ctrl && matches!(key, Key::v | Key::V) {
-                    ps();
-                    return Propagation::Stop;
-                }
-                if ctrl && matches!(key, Key::a | Key::A) {
-                    fl.select_all();
-                    upd();
-                    return Propagation::Stop;
-                }
             }
             Propagation::Proceed
         });
@@ -1849,10 +2222,12 @@ fn build_menubar_model() -> Menu {
     sort_sub.append(Some("Type"), Some("win.sort-type"));
     sort_sub.append(Some("Size"), Some("win.sort-size"));
     view_menu.append_submenu(Some("Sort By"), &sort_sub);
+    view_menu.append(Some("Speech & Hints Preferences... (Ctrl+,)"), Some("win.preferences"));
     bar.append_submenu(Some("_View"), &view_menu);
 
     let help_menu = Menu::new();
     help_menu.append(Some("Keyboard Shortcuts"), Some("win.shortcuts-help"));
+    help_menu.append(Some("Check for Updates..."), Some("win.check-updates"));
     bar.append_submenu(Some("_Help"), &help_menu);
 
     bar
@@ -2547,6 +2922,7 @@ where
 fn show_recursive_search_dialog(
     parent: &ApplicationWindow,
     root_dir: PathBuf,
+    show_hints: bool,
     navigate_to: Rc<dyn Fn(PathBuf)>,
     do_refresh: Rc<dyn Fn(bool, Option<PathBuf>)>,
 ) {
@@ -2572,9 +2948,14 @@ fn show_recursive_search_dialog(
         .orientation(Orientation::Horizontal)
         .spacing(8)
         .build();
+    let placeholder = if show_hints {
+        "File or folder name (press Enter to search)..."
+    } else {
+        "File or folder name..."
+    };
     let entry = SearchEntry::builder()
         .hexpand(true)
-        .placeholder_text("File or folder name (press Enter to search)...")
+        .placeholder_text(placeholder)
         .build();
     a11y::set_label(&entry, "Search term");
     let find_btn = Button::with_label("Search");
@@ -2582,8 +2963,13 @@ fn show_recursive_search_dialog(
     bar.append(&entry);
     bar.append(&find_btn);
 
+    let init_status = if show_hints {
+        "Enter a name and press Enter or Search."
+    } else {
+        "Ready."
+    };
     let status = Label::builder()
-        .label("Enter a name and press Enter or Search.")
+        .label(init_status)
         .halign(Align::Start)
         .accessible_role(AccessibleRole::Status)
         .build();
@@ -2731,4 +3117,126 @@ fn show_recursive_search_dialog(
     attach_dialog_escape(&dlg);
     dlg.present();
     entry.grab_focus();
+}
+
+fn show_preferences_dialog<F>(
+    parent: &ApplicationWindow,
+    current_verbosity: Verbosity,
+    current_show_hints: bool,
+    current_auto_updates: bool,
+    on_save: F,
+) where
+    F: FnOnce(Verbosity, bool, bool) + 'static,
+{
+    let dlg = Window::builder()
+        .title("Speech & Hints Preferences")
+        .transient_for(parent)
+        .modal(true)
+        .default_width(420)
+        .resizable(false)
+        .build();
+    dlg.set_accessible_role(AccessibleRole::Dialog);
+    a11y::set_label(&dlg, "Speech and Hints Preferences");
+
+    let root = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(10)
+        .margin_top(16)
+        .margin_bottom(16)
+        .margin_start(16)
+        .margin_end(16)
+        .build();
+
+    let heading = Label::builder()
+        .label("Announcement verbosity:")
+        .halign(Align::Start)
+        .build();
+
+    let opt_min = CheckButton::with_label("Minimal — names only");
+    let opt_norm = CheckButton::with_label("Normal — name, type, and size");
+    let opt_verb = CheckButton::with_label("Verbose — full details including dates and paths");
+    opt_norm.set_group(Some(&opt_min));
+    opt_verb.set_group(Some(&opt_min));
+
+    match current_verbosity {
+        Verbosity::Minimal => opt_min.set_active(true),
+        Verbosity::Normal => opt_norm.set_active(true),
+        Verbosity::Verbose => opt_verb.set_active(true),
+    }
+
+    let hints_cb = CheckButton::with_label("Read extra keyboard hints and instructional prompts");
+    hints_cb.set_active(current_show_hints);
+
+    let updates_cb = CheckButton::with_label("Check for updates automatically (once a day)");
+    updates_cb.set_active(current_auto_updates);
+
+    let btns = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .spacing(8)
+        .halign(Align::End)
+        .build();
+    let cancel_btn = Button::with_label("Cancel");
+    let save_btn = Button::with_label("Save");
+    save_btn.add_css_class("suggested-action");
+    btns.append(&cancel_btn);
+    btns.append(&save_btn);
+
+    let radio_group = GtkBox::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(6)
+        .accessible_role(AccessibleRole::Group)
+        .build();
+    a11y::labelled_by(&radio_group, &heading);
+    radio_group.append(&opt_min);
+    radio_group.append(&opt_norm);
+    radio_group.append(&opt_verb);
+
+    root.append(&heading);
+    root.append(&radio_group);
+    root.append(&Separator::new(Orientation::Horizontal));
+    root.append(&hints_cb);
+    root.append(&updates_cb);
+    root.append(&btns);
+    dlg.set_child(Some(&root));
+    dlg.set_default_widget(Some(&save_btn));
+
+    let cb = Rc::new(RefCell::new(Some(on_save)));
+    let dlg_w = dlg.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(d) = dlg_w.upgrade() {
+            d.close();
+        }
+    });
+    let dlg_w = dlg.downgrade();
+    {
+        let opt_min = opt_min.clone();
+        let opt_verb = opt_verb.clone();
+        let hints_cb = hints_cb.clone();
+        let updates_cb = updates_cb.clone();
+        save_btn.connect_clicked(move |_| {
+            let selected = if opt_min.is_active() {
+                Verbosity::Minimal
+            } else if opt_verb.is_active() {
+                Verbosity::Verbose
+            } else {
+                Verbosity::Normal
+            };
+            let hints = hints_cb.is_active();
+            let auto_upd = updates_cb.is_active();
+            if let Some(d) = dlg_w.upgrade() {
+                d.close();
+            }
+            if let Some(f) = cb.borrow_mut().take() {
+                f(selected, hints, auto_upd);
+            }
+        });
+    }
+
+    attach_dialog_escape(&dlg);
+    dlg.present();
+    match current_verbosity {
+        Verbosity::Minimal => opt_min.grab_focus(),
+        Verbosity::Normal => opt_norm.grab_focus(),
+        Verbosity::Verbose => opt_verb.grab_focus(),
+    };
 }

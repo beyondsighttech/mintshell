@@ -9,6 +9,25 @@ use crate::error::{AppError, AppResult};
 
 const MAX_HISTORY_ITEMS: usize = 100;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verbosity {
+    Minimal,
+    #[default]
+    Normal,
+    Verbose,
+}
+
+impl Verbosity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Verbosity::Minimal => "Minimal (names only)",
+            Verbosity::Normal => "Normal (essential info)",
+            Verbosity::Verbose => "Verbose (full details)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -17,7 +36,15 @@ pub struct AppConfig {
     pub lock_cmd: String,
     pub volume_step: u8,
     pub max_search_results: usize,
+    pub verbosity: Verbosity,
+    pub show_hints: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     pub shortcuts: BTreeMap<String, String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -40,6 +67,9 @@ impl Default for AppConfig {
             lock_cmd: "mate-screensaver-command -l".to_string(),
             volume_step: 5,
             max_search_results: 30,
+            verbosity: Verbosity::Normal,
+            show_hints: false,
+            auto_check_updates: true,
             shortcuts,
         }
     }
@@ -71,6 +101,10 @@ pub fn log_path() -> PathBuf {
     config_dir().join("mintshell.log")
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 impl AppConfig {
     pub fn load() -> Self {
         Self::load_from(&config_path())
@@ -81,6 +115,28 @@ impl AppConfig {
             Ok(raw) => serde_json::from_str::<AppConfig>(&raw).unwrap_or_default(),
             Err(_) => AppConfig::default(),
         }
+    }
+
+    /// Loads config strictly so callers saving preferences never overwrite a
+    /// malformed config file with defaults. Missing file returns defaults.
+    pub fn load_strict_from(path: &Path) -> AppResult<Self> {
+        match fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str::<AppConfig>(&raw).map_err(|e| {
+                AppError::Config(format!(
+                    "Existing config {} is invalid ({e}); refusing to overwrite it.",
+                    path.display()
+                ))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppConfig::default()),
+            Err(e) => Err(AppError::Io(format!(
+                "Could not read {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    pub fn load_strict() -> AppResult<Self> {
+        Self::load_strict_from(&config_path())
     }
 
     pub fn save(&self) -> AppResult<()> {
@@ -142,16 +198,39 @@ pub fn push_history_to(path: &Path, entry: &str) -> AppResult<()> {
 }
 
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> AppResult<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)
-        .map_err(|e| AppError::Io(format!("Failed to write {}: {e}", tmp.display())))?;
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mintshell");
+    let pid = std::process::id();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.{pid}.{seq}.tmp"));
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    fs::rename(&tmp, path)
-        .map_err(|e| AppError::Io(format!("Failed to replace {}: {e}", path.display())))?;
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| AppError::Io(format!("Failed to create {}: {e}", tmp.display())))?;
+    if let Err(e) = file.write_all(bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(AppError::Io(format!("Failed to write {}: {e}", tmp.display())));
+    }
+    if let Err(e) = file.flush() {
+        let _ = fs::remove_file(&tmp);
+        return Err(AppError::Io(format!("Failed to flush {}: {e}", tmp.display())));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(AppError::Io(format!("Failed to replace {}: {e}", path.display())));
+    }
     Ok(())
 }
 
@@ -174,7 +253,35 @@ mod tests {
         let loaded = AppConfig::load_from(&p);
         assert_eq!(loaded.settings_cmd, "mate-control-center");
         assert_eq!(loaded.clamped_volume_step(), 5);
+        assert_eq!(loaded.verbosity, Verbosity::Normal);
+        assert!(!loaded.show_hints);
         let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn loads_legacy_config_without_verbosity_fields() {
+        let p = temp_path("legacy_config.json");
+        fs::write(&p, r#"{"file_manager_cmd":"caja","volume_step":10}"#).unwrap();
+        let loaded = AppConfig::load_from(&p);
+        assert_eq!(loaded.verbosity, Verbosity::Normal);
+        assert!(!loaded.show_hints);
+        assert_eq!(loaded.volume_step, 10);
+        let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn strict_load_rejects_invalid_verbosity_and_write_is_private() {
+        let p = temp_path("bad_verbosity.json");
+        write_private_file(&p, br#"{"verbosity":"ultra"}"#).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(AppConfig::load_strict_from(&p).is_err());
+        let _ = fs::remove_file(&p);
+        assert!(AppConfig::load_strict_from(&p).is_ok());
     }
 
     #[test]

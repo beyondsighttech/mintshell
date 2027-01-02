@@ -3,6 +3,7 @@ pub mod clipboard_ui;
 pub mod quick_settings;
 pub mod run_dialog;
 pub mod task_manager;
+pub mod updater_ui;
 pub mod window_switcher;
 
 use std::cell::RefCell;
@@ -98,7 +99,9 @@ pub fn attach_escape_to_close(window: &ApplicationWindow, prev_window: Rc<RefCel
 pub fn restore_focus(prev_window: Option<u32>) {
     if let Some(id) = prev_window {
         gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(60), move || {
-            let _ = window_mgr::activate_window(id);
+            std::thread::spawn(move || {
+                let _ = window_mgr::activate_window(id);
+            });
         });
     }
 }
@@ -129,8 +132,9 @@ where
         .margin_end(16)
         .build();
 
+    let safe_message = crate::logging::redact_secrets(message);
     let msg_label = Label::builder()
-        .label(message)
+        .label(&safe_message)
         .halign(Align::Start)
         .wrap(true)
         .selectable(true)
@@ -177,6 +181,16 @@ where
         });
     }
     dlg.add_controller(key_ctrl);
+
+    {
+        let cb_close = cb.clone();
+        dlg.connect_close_request(move |_| {
+            if let Some(f) = cb_close.borrow_mut().take() {
+                f();
+            }
+            Propagation::Proceed
+        });
+    }
 
     dlg.present();
     ok_btn.grab_focus();

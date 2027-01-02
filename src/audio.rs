@@ -3,6 +3,8 @@ use std::process::Command;
 use crate::error::{AppError, AppResult};
 use crate::log_info;
 
+const MAX_VOLUME_PERCENT: u8 = 150;
+
 #[derive(Debug, Clone)]
 pub struct VolumeStatus {
     pub available: bool,
@@ -56,11 +58,17 @@ pub fn get_status() -> VolumeStatus {
     }
 }
 
+fn pactl_cmd() -> Command {
+    let mut cmd = Command::new("pactl");
+    cmd.env("LC_ALL", "C");
+    cmd
+}
+
 fn read_pactl_target(kind: &str, target: &str) -> (bool, u8, bool, Option<String>) {
     let vol_cmd = format!("get-{kind}-volume");
     let mute_cmd = format!("get-{kind}-mute");
 
-    let vol_out = match Command::new("pactl").args([&vol_cmd, target]).output() {
+    let vol_out = match pactl_cmd().args([&vol_cmd, target]).output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
         Ok(o) => {
             return (
@@ -73,26 +81,27 @@ fn read_pactl_target(kind: &str, target: &str) -> (bool, u8, bool, Option<String
         Err(e) => return (false, 0, false, Some(e.to_string())),
     };
 
-    let mute_out = Command::new("pactl")
-        .args([&mute_cmd, target])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
+    let (muted, mute_err) = match pactl_cmd().args([&mute_cmd, target]).output() {
+        Ok(o) if o.status.success() => (parse_pactl_mute(&String::from_utf8_lossy(&o.stdout)), None),
+        Ok(o) => (
+            false,
+            Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+        ),
+        Err(e) => (false, Some(e.to_string())),
+    };
 
     (
         true,
         parse_pactl_percent(&vol_out).unwrap_or(0),
-        parse_pactl_mute(&mute_out),
-        None,
+        muted,
+        mute_err,
     )
 }
 
 pub fn set_volume(percent: u8) -> AppResult<VolumeStatus> {
-    let clamped = percent.min(100);
+    let clamped = percent.min(MAX_VOLUME_PERCENT);
     let arg = format!("{clamped}%");
-    let out = Command::new("pactl")
+    let out = pactl_cmd()
         .args(["set-sink-volume", "@DEFAULT_SINK@", &arg])
         .output()
         .map_err(|e| AppError::Audio(format!("Failed to run pactl: {e}")))?;
@@ -107,7 +116,7 @@ pub fn set_volume(percent: u8) -> AppResult<VolumeStatus> {
 }
 
 pub fn toggle_mute() -> AppResult<VolumeStatus> {
-    let out = Command::new("pactl")
+    let out = pactl_cmd()
         .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
         .output()
         .map_err(|e| AppError::Audio(format!("Failed to run pactl: {e}")))?;
@@ -122,7 +131,7 @@ pub fn toggle_mute() -> AppResult<VolumeStatus> {
 }
 
 pub fn toggle_mic_mute() -> AppResult<VolumeStatus> {
-    let out = Command::new("pactl")
+    let out = pactl_cmd()
         .args(["set-source-mute", "@DEFAULT_SOURCE@", "toggle"])
         .output()
         .map_err(|e| AppError::Audio(format!("Failed to run pactl: {e}")))?;
@@ -136,12 +145,13 @@ pub fn toggle_mic_mute() -> AppResult<VolumeStatus> {
     Ok(get_status())
 }
 
+/// Parses the first percentage reported by `pactl` (preserving boosted volume up to 150%).
 pub fn parse_pactl_percent(output: &str) -> Option<u8> {
     for token in output.split_whitespace() {
         if let Some(num) = token.strip_suffix('%')
             && let Ok(val) = num.trim().parse::<u16>()
         {
-            return Some(val.min(100) as u8);
+            return Some(val.min(MAX_VOLUME_PERCENT as u16) as u8);
         }
     }
     None
@@ -164,7 +174,8 @@ mod tests {
     }
 
     #[test]
-    fn clamps_volume_above_100() {
-        assert_eq!(parse_pactl_percent("Volume: front-left: 150%"), Some(100));
+    fn preserves_boosted_volume_and_clamps_extreme_values() {
+        assert_eq!(parse_pactl_percent("Volume: front-left: 125%"), Some(125));
+        assert_eq!(parse_pactl_percent("Volume: front-left: 220%"), Some(150));
     }
 }

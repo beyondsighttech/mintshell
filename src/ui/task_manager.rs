@@ -34,9 +34,11 @@ pub fn open(app: &Application) {
         .default_width(580)
         .default_height(500)
         .build();
+    let cfg = crate::config::AppConfig::load();
     a11y::set_label(&window, "MintShell Task Manager");
-    a11y::set_description(
+    a11y::set_hint_description(
         &window,
+        cfg.show_hints,
         "View running apps and processes. Use Up and Down arrows in the process list, Tab to reach End Task, Force End, and Refresh buttons, Escape to close.",
     );
 
@@ -60,10 +62,14 @@ pub fn open(app: &Application) {
     a11y::set_label(&filter_entry, "Filter processes");
 
     let all_users_check = CheckButton::with_label("Show all users");
-    a11y::set_description(&all_users_check, "Include system processes owned by other users");
+    a11y::set_hint_description(
+        &all_users_check,
+        cfg.show_hints,
+        "Include system processes owned by other users",
+    );
 
     let refresh_btn = Button::with_label("Refresh");
-    a11y::set_description(&refresh_btn, "Refresh process list (F5)");
+    a11y::set_hint_description(&refresh_btn, cfg.show_hints, "Refresh process list (F5)");
 
     top_row.append(&filter_entry);
     top_row.append(&all_users_check);
@@ -95,11 +101,19 @@ pub fn open(app: &Application) {
         .build();
 
     let end_btn = Button::with_label("End Task");
-    a11y::set_description(&end_btn, "Send graceful close signal (SIGTERM) to selected process");
+    a11y::set_hint_description(
+        &end_btn,
+        cfg.show_hints,
+        "Send graceful close signal (SIGTERM) to selected process",
+    );
 
     let kill_btn = Button::with_label("Force End");
     kill_btn.add_css_class("destructive-action");
-    a11y::set_description(&kill_btn, "Force terminate selected process immediately (SIGKILL)");
+    a11y::set_hint_description(
+        &kill_btn,
+        cfg.show_hints,
+        "Force terminate selected process immediately (SIGKILL)",
+    );
 
     let close_btn = Button::with_label("Close");
 
